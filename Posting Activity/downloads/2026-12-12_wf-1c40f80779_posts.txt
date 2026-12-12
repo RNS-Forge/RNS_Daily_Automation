@@ -1,0 +1,20 @@
+Workflow ID: wf-1c40f80779
+Topic: Ask HN: Technical books for learning AI?
+Source: https://news.ycombinator.com/item?id=50854831
+Image Path: C:\Temp Files\Daily Tasks Automation\Posting Activity\downloads\2026-12-12_3.png
+
+=== LINKEDIN POST ===
+Navigating the vast landscape of AI literature can be overwhelming, especially when trying to balance foundational math with modern engineering.
+
+Recent community discussions highlight two distinct approaches to learning artificial intelligence: starting from the classical ground up with linear algebra, neural networks, backpropagation, and gradient descent, or diving straight into hands-on work using PyTorch and open-weight large language models before tackling the underlying theory.
+
+Understanding the core mechanics of gradients and network architecture remains critical for long-term professional growth, but starting hands-on can provide the immediate context needed to make complex theoretical texts much more digestible.
+
+The most effective learning path often combines modern implementation with classical rigor, allowing engineers to build functional systems today while mastering the foundational principles for tomorrow.
+
+Source: https://news.ycombinator.com/item?id=50854831
+
+#ArtificialIntelligence #MachineLearning #DeepLearning #PyTorch #SoftwareEngineering
+
+=== X POST ===
+N/A

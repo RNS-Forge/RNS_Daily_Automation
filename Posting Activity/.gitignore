@@ -1,0 +1,30 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Secrets & Environment
+.env
+*.env.local
+
+# Runtime Logs & Storage Artifacts
+logs/*.log*
+storage/articles/*
+!storage/articles/.gitkeep
+storage/generated_content/*
+!storage/generated_content/.gitkeep
+storage/images/*.png
+storage/images/*.jpg
+downloads/*.png
+downloads/*.jpg
+downloads/*.jpeg
+downloads/*.webp
+storage/reports/*
+!storage/reports/.gitkeep
+data/
+
+# OS
+Thumbs.db
+Desktop.ini

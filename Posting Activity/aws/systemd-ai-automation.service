@@ -1,0 +1,15 @@
+[Unit]
+Description=AI Content Automation Daily Scheduler & Email Approval Webhook
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/ai-content-automation
+EnvironmentFile=/opt/ai-content-automation/.env
+ExecStart=/opt/ai-content-automation/.venv/bin/python main.py serve-aws
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

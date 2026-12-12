@@ -1,0 +1,20 @@
+Workflow ID: wf-2686edf7e9
+Topic: Show HN: AI Era: an open timeline of artificial intelligence since 1700
+Source: https://eraofai.org/
+Image Path: C:\Temp Files\Daily Tasks Automation\Posting Activity\downloads\2026-12-12.png
+
+=== LINKEDIN POST ===
+We often think of artificial intelligence as a phenomenon born in the digital age, but its intellectual foundations were laid centuries ago.
+
+A newly highlighted open timeline traces the roots of artificial intelligence far back into history, capturing foundational mathematical breakthroughs like Gottfried Wilhelm Leibniz's binary system in 1703, Jacob Bernoulli's law of large numbers, Thomas Bayes's work on inverse probability, and Adrien-Marie Legendre's method of least squares.
+
+Understanding the historical trajectory of probability, binary logic, and optimization reveals that modern machine learning is the culmination of centuries of mathematical inquiry rather than a sudden technological leap.
+
+As we continue to build increasingly complex AI systems, keeping sight of these long-term mathematical foundations helps ground our perspective on where the technology came from and where it is heading.
+
+Source: https://eraofai.org/
+
+#ArtificialIntelligence #MachineLearning #TechHistory #DataScience
+
+=== X POST ===
+N/A

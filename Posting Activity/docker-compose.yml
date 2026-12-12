@@ -1,0 +1,13 @@
+services:
+  ai-automation:
+    build: .
+    container_name: ai-content-automation
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./downloads:/app/downloads
+      - ./logs:/app/logs
+      - ./storage:/app/storage
