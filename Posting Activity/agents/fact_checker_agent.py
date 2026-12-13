@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from config.settings import get_settings
 from repositories.topic_repository import TopicRepository
 from services.gemini_service import GeminiService
 
@@ -34,6 +36,37 @@ class FactCheckingAgent:
     def __init__(self, topic_repo: TopicRepository | None = None):
         self.topic_repo = topic_repo or TopicRepository()
 
+    def _deterministic_grounding_check(
+        self,
+        claims: list[str],
+        extracted_content: str,
+        source_url: str,
+    ) -> FactCheckOutput | None:
+        if not claims or len(extracted_content or "") < 120 or not source_url.startswith("http"):
+            return None
+        haystack = extracted_content.lower()
+        stopwords = {"the", "and", "for", "with", "that", "this", "from", "are", "was", "were", "has", "have"}
+        verified: list[str] = []
+        unsupported: list[str] = []
+        for claim in claims:
+            nums = re.findall(r"\b\d+(?:\.\d+)?%?\b", claim)
+            words = [w for w in re.findall(r"[a-z]{3,}", claim.lower()) if w not in stopwords]
+            nums_ok = all(n in haystack for n in nums)
+            overlap = sum(1 for w in words if w in haystack) / max(1, len(words))
+            if nums_ok and overlap >= 0.45:
+                verified.append(claim)
+            else:
+                unsupported.append(claim)
+
+        if verified and not unsupported:
+            return FactCheckOutput(
+                verification_status="VERIFIED",
+                verified_claims=verified,
+                unsupported_claims=[],
+                reviewer_notes="All claims passed deterministic number & lexical grounding against source text (minimal-API mode).",
+            )
+        return None
+
     def run(
         self,
         workflow_id: str,
@@ -43,6 +76,34 @@ class FactCheckingAgent:
         test_mode: bool = False,
     ) -> dict[str, Any]:
         fallbacks: list[str] = []
+        settings = get_settings()
+        claims = [str(c) for c in (research_notes.get("key_claims") or []) if str(c).strip()]
+
+        if settings.MINIMAL_API_CALLS and not test_mode:
+            det = self._deterministic_grounding_check(
+                claims=claims,
+                extracted_content=extracted_content,
+                source_url=selected_topic.get("source_url", ""),
+            )
+            if det is not None:
+                result = det
+                fallbacks.append("fact_check_deterministic_zero_llm")
+                self.topic_repo.save_fact_check(
+                    workflow_id=workflow_id,
+                    topic_id=selected_topic.get("id"),
+                    verification_status=result.verification_status,
+                    verified_claims=result.verified_claims,
+                    unsupported_claims=result.unsupported_claims,
+                    reviewer_notes=result.reviewer_notes,
+                )
+                return {
+                    "fact_check_status": result.verification_status,
+                    "verified_claims": result.verified_claims,
+                    "unsupported_claims": result.unsupported_claims,
+                    "fact_check_notes": result.reviewer_notes,
+                    "fallbacks": fallbacks,
+                }
+
         try:
             gemini = GeminiService()
             user_prompt = (

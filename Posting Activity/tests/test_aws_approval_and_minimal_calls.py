@@ -438,13 +438,17 @@ def test_email_rfc_headers_and_varied_linkedin_templates(tmp_path, monkeypatch):
     assert "Sanjay AI Digest" in msg["From"]
     assert msg["Subject"].startswith("LinkedIn Draft Ready (")
 
-    # Verify distinct LinkedIn formatting across professional templates
+    # Verify distinct LinkedIn formatting & link placements across 8 templates
     mock_content_repo = MagicMock()
     mock_content_repo.upsert_generated_content.return_value = {"id": "content-1"}
-    li_agent = LinkedInContentAgent(content_repo=mock_content_repo)
+    mock_brain = MagicMock()
+    mock_brain.pick_fresh_linkedin_template.side_effect = lambda workflow_id, available_templates, template_override=None: next(
+        t for t in available_templates if t["id"] == template_override
+    )
+    li_agent = LinkedInContentAgent(content_repo=mock_content_repo, brain_manager=mock_brain)
 
     outputs = {}
-    for tmpl_id in ("executive_briefing", "engineer_deep_dive", "builder_playbook", "signal_and_impact"):
+    for tmpl_id in ("two_para_link", "one_para_question_link", "link_mid_analysis", "numbered_playbook", "signal_briefing"):
         out = li_agent.run(
             workflow_id=f"wf-{tmpl_id}",
             selected_topic={"id": "t1", "article_title": "AI Release", "source_url": "https://example.com/ai", "source_name": "Lab"},
@@ -456,11 +460,11 @@ def test_email_rfc_headers_and_varied_linkedin_templates(tmp_path, monkeypatch):
         outputs[tmpl_id] = out["post_content"]
         assert out["template_style"] == tmpl_id
 
-    assert "Key Takeaways:\n-" in outputs["executive_briefing"]
-    assert "What changed:\n" in outputs["engineer_deep_dive"]
-    assert "What AI teams should watch:\n1." in outputs["builder_playbook"]
-    assert "Bottom line:" in outputs["signal_and_impact"]
-    assert len(LINKEDIN_TEMPLATES) == 6
+    assert "Full report (Lab): https://example.com/ai" in outputs["two_para_link"]
+    assert "Announcement (Lab): https://example.com/ai\n\nWhy it matters:" in outputs["link_mid_analysis"]
+    assert "What AI teams should watch:\n1." in outputs["numbered_playbook"]
+    assert "Signal:" in outputs["signal_briefing"] and "Bottom line:" in outputs["signal_briefing"]
+    assert len(LINKEDIN_TEMPLATES) == 8
 
     reset_settings_cache()
 
@@ -507,5 +511,102 @@ def test_random_daily_scheduler_window_and_peak_distribution(monkeypatch):
         assert "75% 08:00-11:00" in body["daily_run_time"]
         next_dt = datetime.fromisoformat(body["next_run"])
         assert 7 <= next_dt.hour < 19
+
+    reset_settings_cache()
+
+
+def test_db_manager_cooldown_brain_and_zero_wasted_api_calls(tmp_path, monkeypatch):
+    from agents.db_manager_agent import DBManagerAgent
+    from agents.fact_checker_agent import FactCheckingAgent
+    from agents.image_agent import ImageCreationAgent
+    from agents.linkedin_agent import LINKEDIN_TEMPLATES
+    from agents.orchestrator import BrainManagerAgent
+
+    mock_repo = MagicMock()
+    mock_repo.existing_fingerprints.return_value = {"fp-old-1"}
+    mock_repo.get_processed_topic_keys.return_value = [
+        {
+            "article_title": "Mazda and OpenAI rethink automotive design with Astra",
+            "source_url": "https://openai.com/index/mazda-astra",
+            "content_fingerprint": "fp-old-1",
+        }
+    ]
+    mock_repo.get_recent_topics_within_days.return_value = [
+        {"article_title": "Mazda and OpenAI rethink automotive design with Astra"}
+    ]
+    mock_repo.get_recent_linkedin_templates.return_value = ["two_para_link", "one_para_question_link"]
+
+    db_mgr = DBManagerAgent(topic_repo=mock_repo)
+    brain = BrainManagerAgent(db_manager=db_mgr)
+
+    candidates = [
+        {
+            "id": "c-dup-url",
+            "article_title": "Totally New Title Wrapper",
+            "source_url": "https://openai.com/index/mazda-astra?utm_source=feed",
+            "content_fingerprint": "fp-new-x",
+            "topic_score": 99.0,
+        },
+        {
+            "id": "c-related-2d",
+            "article_title": "OpenAI partners with Mazda on Astra automotive engineering",
+            "source_url": "https://techcrunch.com/mazda-openai-astra-story",
+            "content_fingerprint": "fp-new-y",
+            "topic_score": 95.0,
+        },
+        {
+            "id": "c-fresh",
+            "article_title": "NVIDIA launches Blackwell Ultra inference servers",
+            "source_url": "https://huggingface.co/blog/blackwell-ultra",
+            "content_fingerprint": "fp-new-z",
+            "topic_score": 82.0,
+        },
+    ]
+    chosen, notes = brain.choose_topic(candidates)
+    assert chosen is not None
+    assert chosen["id"] == "c-fresh"
+    assert notes == ["db_guard_skipped:2"]
+
+    tmpl = brain.pick_fresh_linkedin_template("wf-fresh-1", LINKEDIN_TEMPLATES)
+    assert tmpl["id"] not in ("two_para_link", "one_para_question_link")
+
+    # FactCheckingAgent uses deterministic grounding (0 Gemini calls) when MINIMAL_API_CALLS=true
+    monkeypatch.setenv("MINIMAL_API_CALLS", "true")
+    monkeypatch.setenv("ALLOW_GENERATED_IMAGES", "false")
+    monkeypatch.setenv("ALLOW_TEXT_ONLY_IF_IMAGE_FAILS", "true")
+    monkeypatch.setenv("IMAGE_PROVIDER", "google_search")
+    monkeypatch.setenv("IMAGE_FALLBACK_PROVIDER", "none")
+    reset_settings_cache()
+
+    with patch("agents.fact_checker_agent.GeminiService") as mock_fc_gem:
+        fc = FactCheckingAgent(topic_repo=mock_repo).run(
+            workflow_id="wf-fc-det",
+            selected_topic={"id": "t1", "article_title": "Blackwell Ultra", "source_url": "https://huggingface.co/blog/blackwell-ultra"},
+            research_notes={"key_claims": ["Blackwell Ultra delivers 2.5x throughput on FP4 workloads."]},
+            extracted_content=(
+                "NVIDIA announced Blackwell Ultra today. In benchmarks published in the release post, "
+                "Blackwell Ultra delivers 2.5x throughput on FP4 workloads across data center clusters."
+            ),
+            test_mode=False,
+        )
+        assert fc["fact_check_status"] == "VERIFIED"
+        mock_fc_gem.assert_not_called()
+
+    # ImageCreationAgent skips generated image fallback when Google search yields nothing and ALLOW_GENERATED_IMAGES=false
+    with (
+        patch("agents.image_agent.ImageSearchManager.run", side_effect=RuntimeError("no results")),
+        patch("agents.image_agent.create_image_asset") as mock_gen_img,
+        patch("agents.image_agent.GeminiService") as mock_img_gem,
+    ):
+        img_out = ImageCreationAgent(content_repo=MagicMock(), storage_service=MagicMock()).run(
+            workflow_id="wf-no-gen",
+            selected_topic={"article_title": "AI", "source_url": "https://example.com"},
+            research_notes={"research_summary": "AI"},
+            test_mode=False,
+        )
+        assert img_out["image_status"] == "SKIPPED_NO_MATCH"
+        assert img_out["image_path"] is None
+        mock_gen_img.assert_not_called()
+        mock_img_gem.assert_not_called()
 
     reset_settings_cache()

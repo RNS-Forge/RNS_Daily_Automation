@@ -611,6 +611,59 @@ def cmd_linkedin_auth() -> int:
         return 1
 
 
+def cmd_sync_x_tagui(test_mode: bool = False) -> int:
+    """Publish any email-approved EC2 X drafts waiting in Supabase using local Windows TagUI."""
+    from repositories.publication_repository import PublicationRepository
+
+    settings = get_settings()
+    pending = PublicationRepository().get_pending_x_publications(limit=5)
+    if not pending:
+        console.print("[dim]No email-approved pending X posts waiting for TagUI publishing.[/dim]")
+        return 0
+
+    for item in pending:
+        wf_id = item["workflow_id"]
+        local_img = item.get("image_path")
+        if not (local_img and Path(str(local_img)).is_file()):
+            src_img = (item.get("image_metadata") or {}).get("source_image_url")
+            if src_img and str(src_img).startswith("http"):
+                try:
+                    import httpx
+                    from io import BytesIO
+                    from PIL import Image
+
+                    resp = httpx.get(str(src_img), timeout=15.0, follow_redirects=True)
+                    if resp.status_code < 400:
+                        target = settings.downloads_dir / f"{wf_id}_x.png"
+                        with Image.open(BytesIO(resp.content)) as im:
+                            im.convert("RGB").save(target, format="PNG", optimize=True)
+                        local_img = str(target)
+                except Exception as exc:
+                    console.print(f"[yellow]Could not download image for {wf_id}: {exc}[/yellow]")
+
+        console.print(f"[cyan]Publishing pending X post via TagUI for {wf_id}...[/cyan]")
+        res = XPublisher().publish(
+            workflow_id=wf_id,
+            content_id=str(item["content_id"]) if item.get("content_id") else None,
+            text=item["post_content"],
+            image_path=local_img,
+            test_mode=test_mode,
+        )
+        console.print(f"[bold]X result ({wf_id}):[/bold] {res.get('publication_status')} {res.get('error_message') or ''}")
+        if res.get("publication_status") == "PUBLISHED":
+            wf_row = WorkflowRepository().get_workflow(wf_id) or {}
+            snap = dict(wf_row.get("state_snapshot") or {})
+            snap["x_publication_status"] = "PUBLISHED"
+            li_done = snap.get("linkedin_publication_status") in ("PUBLISHED", "MOCK_PUBLISHED", "NOT_STARTED", None)
+            WorkflowRepository().update_workflow(
+                workflow_id=wf_id,
+                workflow_status="COMPLETED" if li_done else wf_row.get("workflow_status"),
+                overall_result="SUCCESS" if li_done else wf_row.get("overall_result"),
+                state_snapshot=snap,
+            )
+    return 0
+
+
 def cmd_daily_run(test_mode: bool = False) -> int:
     if not startup_checks(test_mode=test_mode):
         return 1
@@ -659,7 +712,7 @@ def interactive_shell(test_mode: bool = False) -> int:
     console.print(
         Panel.fit(
             "[bold]AI Multi-Agent Social Media Automation CLI[/bold]\n"
-            "Commands: start | auto | linkedin | twitter | daily-run | serve-aws | linkedin-auth | publish-manual | status | history | report | retry | stop | exit",
+            "Commands: start | auto | linkedin | twitter | daily-run | serve-aws | sync-x-tagui | linkedin-auth | publish-manual | status | history | report | retry | stop | exit",
             border_style="cyan",
         )
     )
@@ -697,6 +750,8 @@ def interactive_shell(test_mode: bool = False) -> int:
             cmd_daily_run(test_mode=use_test)
         elif cmd == "serve-aws":
             cmd_serve_aws()
+        elif cmd == "sync-x-tagui":
+            cmd_sync_x_tagui(test_mode=use_test)
         elif cmd == "linkedin-auth":
             cmd_linkedin_auth()
         elif cmd == "publish-manual":
@@ -713,7 +768,7 @@ def interactive_shell(test_mode: bool = False) -> int:
             cmd_stop()
         elif cmd == "help":
             console.print(
-                "Available commands: start, auto, linkedin, twitter, daily-run, serve-aws, linkedin-auth, publish-manual, status, history, report, retry, stop, exit "
+                "Available commands: start, auto, linkedin, twitter, daily-run, serve-aws, sync-x-tagui, linkedin-auth, publish-manual, status, history, report, retry, stop, exit "
                 "(use 'auto' or '--auto' for zero-prompt execution; '--test-mode' for mocked publishing)"
             )
         else:
@@ -734,6 +789,7 @@ def main() -> int:
             "twitter",
             "daily-run",
             "serve-aws",
+            "sync-x-tagui",
             "linkedin-auth",
             "publish-manual",
             "status",
@@ -772,6 +828,8 @@ def main() -> int:
             return cmd_daily_run(test_mode=args.test_mode)
         if args.command == "serve-aws":
             return cmd_serve_aws()
+        if args.command == "sync-x-tagui":
+            return cmd_sync_x_tagui(test_mode=args.test_mode)
         if args.command == "linkedin-auth":
             return cmd_linkedin_auth()
         if args.command == "publish-manual":

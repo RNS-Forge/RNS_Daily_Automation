@@ -86,3 +86,25 @@ class PublicationRepository:
                 row = cur.fetchone()
             conn.commit()
         return dict(row)
+
+    def get_pending_x_publications(self, limit: int = 5) -> list[dict[str, Any]]:
+        """Return approved X posts currently waiting for local Windows TagUI/manual publishing."""
+        with self.db.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT p.workflow_id, p.content_id, gc.post_content, gc.image_path,
+                           gc.image_metadata, w.approval_status
+                    FROM public.publications p
+                    JOIN public.workflows w ON w.workflow_id = p.workflow_id
+                    JOIN public.generated_content gc
+                      ON gc.workflow_id = p.workflow_id AND gc.platform = 'x'
+                    WHERE p.platform = 'x'
+                      AND p.publication_status = 'MANUAL_PENDING'
+                      AND w.approval_status IN ('APPROVE_BOTH', 'APPROVE_X_ONLY')
+                    ORDER BY w.started_at DESC
+                    LIMIT %s;
+                    """,
+                    (int(limit),),
+                )
+                return [dict(r) for r in cur.fetchall()]

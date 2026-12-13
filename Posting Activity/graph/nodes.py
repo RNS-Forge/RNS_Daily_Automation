@@ -10,7 +10,7 @@ from langgraph.types import interrupt
 from agents.fact_checker_agent import FactCheckingAgent
 from agents.image_agent import ImageCreationAgent
 from agents.linkedin_agent import LinkedInContentAgent
-from agents.orchestrator import ManagerOrchestratorAgent
+from agents.orchestrator import BrainManagerAgent
 from agents.quality_agent import QualityReviewAgent
 from agents.research_agent import ResearchAgent
 from agents.trend_agent import TrendDiscoveryAgent
@@ -30,7 +30,7 @@ from services.reporting_service import ReportingService, compute_overall_status
 
 logger = logging.getLogger(__name__)
 
-_orchestrator = ManagerOrchestratorAgent()
+_orchestrator = BrainManagerAgent()
 _trend_agent = TrendDiscoveryAgent()
 _research_agent = ResearchAgent()
 _fact_checker = FactCheckingAgent()
@@ -147,20 +147,27 @@ def topic_ranking_node(state: WorkflowState) -> dict[str, Any]:
 def topic_selection_node(state: WorkflowState) -> dict[str, Any]:
     wf_id = state["workflow_id"]
     topics = state.get("discovered_topics") or []
-    if not topics:
+    selected, guard_notes = _orchestrator.choose_topic(topics, test_mode=bool(state.get("test_mode", False)))
+    if not selected:
         return {
             "current_agent": _orchestrator.name,
             "current_stage": "TOPIC_SELECTION_FAILED",
             "workflow_status": "FAILED",
-            "agent_errors": [build_error_record(_orchestrator.name, FailureCategory.NO_TRENDING_TOPICS, "No ranked topics available.")],
+            "agent_errors": [
+                build_error_record(
+                    _orchestrator.name,
+                    FailureCategory.NO_TRENDING_TOPICS,
+                    f"No eligible non-duplicate topics outside 2-day cooldown ({guard_notes[:2]}).",
+                )
+            ],
         }
-    selected = topics[0]
     TopicRepository().mark_selected_topic(wf_id, selected["id"])
     WorkflowRepository().update_workflow(wf_id, selected_topic=selected["article_title"])
     return {
         "current_agent": _orchestrator.name,
         "current_stage": "TOPIC_SELECTION",
         "selected_topic": selected,
+        "fallback_history": guard_notes,
     }
 
 

@@ -9,6 +9,7 @@ import requests
 from requests_oauthlib import OAuth1
 
 from config.settings import get_settings
+from publishers.x_tagui_publisher import XTagUIPublisher
 from repositories.publication_repository import PublicationRepository
 
 logger = logging.getLogger(__name__)
@@ -128,6 +129,47 @@ class XPublisher:
             }
 
         if not self.is_configured():
+            if self.settings.X_USE_TAGUI:
+                tag_res = XTagUIPublisher().publish(workflow_id=workflow_id, text=text, image_path=image_path)
+                if tag_res.get("ok"):
+                    ext_id = tag_res.get("external_post_id") or f"tagui-{workflow_id[:8]}"
+                    self.pub_repo.upsert_publication(
+                        workflow_id=workflow_id,
+                        platform="x",
+                        content_id=content_id,
+                        publication_status="PUBLISHED",
+                        idempotency_key=idempotency_key,
+                        content_fingerprint=fingerprint,
+                        external_post_id=ext_id,
+                        publication_url=None,
+                    )
+                    return {
+                        "publication_status": "PUBLISHED",
+                        "external_post_id": ext_id,
+                        "publication_url": None,
+                        "script_path": tag_res.get("script_path"),
+                        "error_message": None,
+                    }
+
+                status = "MANUAL_PENDING" if tag_res.get("tagui_missing") else "FAILED"
+                err_msg = self.settings.redact_secrets(tag_res.get("error") or "TagUI publishing failed.")
+                self.pub_repo.upsert_publication(
+                    workflow_id=workflow_id,
+                    platform="x",
+                    content_id=content_id,
+                    publication_status=status,
+                    idempotency_key=idempotency_key,
+                    content_fingerprint=fingerprint,
+                    error_message=err_msg,
+                )
+                return {
+                    "publication_status": status,
+                    "external_post_id": None,
+                    "publication_url": None,
+                    "script_path": tag_res.get("script_path"),
+                    "error_message": err_msg,
+                }
+
             msg = "X API credentials missing (or credits unconfigured); saved draft for manual publishing."
             self.pub_repo.upsert_publication(
                 workflow_id=workflow_id,

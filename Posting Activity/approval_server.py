@@ -26,7 +26,11 @@ _scheduler = BackgroundScheduler()
 JOB_ID = "aws_daily_content_job"
 
 
-def run_daily_job(skip_scrape_if_queued: bool = False, test_mode: bool | None = None) -> dict[str, Any]:
+def run_daily_job(
+    skip_scrape_if_queued: bool = False,
+    test_mode: bool | None = None,
+    command: Optional[str] = None,
+) -> dict[str, Any]:
     """Run one daily pipeline and pause at AWAITING_APPROVAL after emailing approval buttons."""
     settings = get_settings()
     db = get_db_service()
@@ -34,9 +38,12 @@ def run_daily_job(skip_scrape_if_queued: bool = False, test_mode: bool | None = 
 
     wf_id = f"wf-{uuid.uuid4().hex[:10]}"
     use_test = settings.TEST_MODE if test_mode is None else test_mode
+    chosen_cmd = (command or settings.DAILY_COMMAND or "start").lower()
+    if chosen_cmd not in ("start", "linkedin", "twitter"):
+        chosen_cmd = "start"
     outcome = start_workflow(
         workflow_id=wf_id,
-        command=settings.DAILY_COMMAND,
+        command=chosen_cmd,
         test_mode=use_test,
         require_human_approval=True,
         unattended=True,
@@ -205,9 +212,16 @@ def health():
 
 
 @app.post("/daily-run")
-def trigger_daily_run(background_tasks: BackgroundTasks):
-    background_tasks.add_task(run_daily_job, False, None)
-    return {"started": True, "message": "Daily run triggered; approval email will be sent when draft is ready."}
+def trigger_daily_run(
+    background_tasks: BackgroundTasks,
+    command: Optional[str] = Query(default=None, description="Optional override: start | linkedin | twitter"),
+):
+    background_tasks.add_task(run_daily_job, False, None, command)
+    return {
+        "started": True,
+        "command": command or get_settings().DAILY_COMMAND,
+        "message": "Daily run triggered; approval email will be sent when draft is ready.",
+    }
 
 
 def _html_page(title: str, body_html: str, status_code: int = 200) -> HTMLResponse:

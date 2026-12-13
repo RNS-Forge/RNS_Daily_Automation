@@ -88,16 +88,18 @@ class Settings(BaseSettings):
     SMTP_USE_TLS: bool = True
     SEND_DRAFT_READY_EMAIL: bool = False
 
-    # Independent Image Creation Configuration
-    IMAGE_PROVIDER: str = "browser_search"
-    IMAGE_FALLBACK_PROVIDER: str = "editorial_pillow"
+    # Independent Image Sourcing (Google Images multi-agent search — no synthetic generation)
+    IMAGE_PROVIDER: str = "google_search"
+    IMAGE_FALLBACK_PROVIDER: str = "none"
+    ALLOW_GENERATED_IMAGES: bool = False
     IMAGE_MODEL: str = "gemini-2.5-flash-image"
     IMAGE_API_KEY: str = ""
     GEMINI_CHAT_URL: str = "https://gemini.google.com/u/1/app?hl=en-IN&pageId=none"
-    ALLOW_TEXT_ONLY_IF_IMAGE_FAILS: bool = False
+    ALLOW_TEXT_ONLY_IF_IMAGE_FAILS: bool = True
 
     # Workflow Policies
     REQUIRE_HUMAN_APPROVAL: bool = True
+    RELATED_TOPIC_COOLDOWN_DAYS: int = 2
     MAX_REVISION_LOOPS: int = 1
     MAX_FACT_CHECK_LOOPS: int = 1
     MINIMAL_API_CALLS: bool = True
@@ -127,12 +129,18 @@ class Settings(BaseSettings):
     LINKEDIN_PERSON_URN: str = ""
     LINKEDIN_API_VERSION: str = "202610"
 
-    # X (Twitter) Official API
+    # X (Twitter) Official API & Local TagUI Fallback
     X_API_KEY: str = ""
     X_API_SECRET: str = ""
     X_ACCESS_TOKEN: str = ""
     X_ACCESS_TOKEN_SECRET: str = ""
     X_BEARER_TOKEN: str = ""
+    X_USE_TAGUI: bool = False
+    TAGUI_CMD: str = "tagui"
+    TAGUI_WAIT_LOAD_SECONDS: int = 10
+    TAGUI_WAIT_UPLOAD_SECONDS: int = 20
+    TAGUI_TIMEOUT_SECONDS: int = 300
+    TAGUI_DISPLAY: str = ""
 
     @property
     def active_gemini_key(self) -> str:

@@ -205,7 +205,7 @@ The project supports unattended **daily scheduled execution** on AWS EC2 / Light
    DAILY_PEAK_END=11:00
    DAILY_PEAK_WEIGHT=0.75
    DAILY_TIMEZONE=Asia/Kolkata
-   DAILY_COMMAND=linkedin
+   DAILY_COMMAND=start
    ```
    Also configure `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME` (or `SMTP_USER`), `SMTP_PASSWORD` (or `SMTP_PASS`), `SMTP_FROM`, and `SMTP_TO` so daily approval emails and completion reports deliver, and optionally `GROQ_API_KEY` + `GROQ_MODEL` as an automatic backup LLM fallback if Gemini hits quota or transient errors.
 
@@ -220,3 +220,4 @@ The project supports unattended **daily scheduled execution** on AWS EC2 / Light
      sudo systemctl enable --now ai-automation-approval
      ```
    - Open inbound TCP port `8080` (or terminate HTTPS with Nginx/Caddy in front of `127.0.0.1:8080`) so `POST` / `REJECT` / `TODAY NO POST` email links reach `GET /approve`, and check `GET /health` to verify DB connectivity and `next_run`.
+   - **X (Twitter) with `DAILY_COMMAND=start`**: Add X API keys (`X_API_KEY`, etc.) for direct EC2 publishing, or leave X keys empty and run `START_AUTOMATION.bat sync-x-tagui` on Windows to auto-post any email-approved EC2 X drafts via TagUI.

@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from agents.db_manager_agent import DBManagerAgent
 from config.sources import load_sources
 from repositories.topic_repository import TopicRepository
 from tools.article_extractor import (
@@ -20,8 +21,9 @@ class TrendDiscoveryAgent:
 
     name = "TrendDiscoveryAgent"
 
-    def __init__(self, topic_repo: TopicRepository | None = None):
+    def __init__(self, topic_repo: TopicRepository | None = None, db_manager: DBManagerAgent | None = None):
         self.topic_repo = topic_repo or TopicRepository()
+        self.db_manager = db_manager or DBManagerAgent(topic_repo=self.topic_repo)
 
     def discover(
         self,
@@ -31,27 +33,30 @@ class TrendDiscoveryAgent:
         skip_scrape_if_queued: bool = False,
     ) -> dict[str, Any]:
         if skip_scrape_if_queued:
-            queued = self.topic_repo.get_unselected_topics(limit=10)
+            queued = self.topic_repo.get_unselected_topics(limit=15)
             if queued:
-                return {
-                    "discovered_topics": [
-                        {
-                            "id": str(r["id"]),
-                            "topic": r["topic"],
-                            "article_title": r["article_title"],
-                            "source_url": r["source_url"],
-                            "source_name": r["source_name"],
-                            "published_at": r["published_at"].isoformat() if r.get("published_at") else None,
-                            "topic_score": float(r["topic_score"]),
-                            "content_fingerprint": r["content_fingerprint"],
-                            "raw_snippet": r.get("raw_snippet", ""),
-                        }
-                        for r in queued
-                    ],
-                    "source_urls": [r["source_url"] for r in queued],
-                    "errors": [],
-                    "fallbacks": ["reused_queued_topics_zero_scrape"],
-                }
+                queued_dicts = [
+                    {
+                        "id": str(r["id"]),
+                        "topic": r["topic"],
+                        "article_title": r["article_title"],
+                        "source_url": r["source_url"],
+                        "source_name": r["source_name"],
+                        "published_at": r["published_at"].isoformat() if r.get("published_at") else None,
+                        "topic_score": float(r["topic_score"]),
+                        "content_fingerprint": r["content_fingerprint"],
+                        "raw_snippet": r.get("raw_snippet", ""),
+                    }
+                    for r in queued
+                ]
+                eligible_queued, skipped_q = self.db_manager.filter_eligible_candidates(queued_dicts)
+                if eligible_queued:
+                    return {
+                        "discovered_topics": eligible_queued,
+                        "source_urls": [r["source_url"] for r in eligible_queued],
+                        "errors": [],
+                        "fallbacks": ["reused_queued_topics_zero_scrape"] + ([f"cooldown_filtered:{len(skipped_q)}"] if skipped_q else []),
+                    }
 
         sources = load_sources()
         chrome = ChromeBrowserTool()
@@ -103,25 +108,22 @@ class TrendDiscoveryAgent:
         if not raw_candidates:
             raise RuntimeError("NO_TRENDING_TOPICS: No AI topics could be extracted from configured sources.")
 
-        existing_fps = self.topic_repo.existing_fingerprints()
-        unique_cands: list[dict[str, Any]] = []
-        seen_batch: set[str] = set()
-        for c in sorted(raw_candidates, key=lambda x: x.topic_score, reverse=True):
-            if c.content_fingerprint in existing_fps or c.content_fingerprint in seen_batch:
-                continue
-            seen_batch.add(c.content_fingerprint)
-            unique_cands.append(
-                {
-                    "topic": c.topic,
-                    "article_title": c.article_title,
-                    "source_url": c.source_url,
-                    "source_name": c.source_name,
-                    "published_at": c.published_at.isoformat() if c.published_at else None,
-                    "topic_score": c.topic_score,
-                    "content_fingerprint": c.content_fingerprint,
-                    "raw_snippet": c.raw_snippet,
-                }
-            )
+        candidate_dicts = [
+            {
+                "topic": c.topic,
+                "article_title": c.article_title,
+                "source_url": c.source_url,
+                "source_name": c.source_name,
+                "published_at": c.published_at.isoformat() if c.published_at else None,
+                "topic_score": c.topic_score,
+                "content_fingerprint": c.content_fingerprint,
+                "raw_snippet": c.raw_snippet,
+            }
+            for c in raw_candidates
+        ]
+        unique_cands, skipped_reasons = self.db_manager.filter_eligible_candidates(candidate_dicts)
+        if skipped_reasons:
+            fallbacks.append(f"db_filtered_duplicates_or_cooldown:{len(skipped_reasons)}")
 
         if not unique_cands and test_mode:
             # Ensure test mode can always proceed even if URL was seen in an earlier test

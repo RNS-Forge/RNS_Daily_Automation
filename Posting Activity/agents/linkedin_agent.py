@@ -3,11 +3,11 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
-from datetime import datetime, timezone
 from typing import Any, Optional
 
 from pydantic import BaseModel, Field
 
+from agents.orchestrator import BrainManagerAgent
 from config.settings import get_settings
 from repositories.content_repository import ContentRepository
 from services.gemini_service import GeminiService
@@ -26,64 +26,78 @@ def _strip_emojis(text: str) -> str:
 
 LINKEDIN_TEMPLATES: list[dict[str, str]] = [
     {
-        "id": "executive_briefing",
-        "label": "Executive Briefing",
+        "id": "two_para_link",
+        "label": "Two Paragraphs + Inline Link",
         "guidance": (
-            "Write an Executive Briefing. Open with a sharp 1-sentence strategic headline, explain the development in 2-3 "
-            "concise sentences, provide 3 crisp single-sentence bullets in key_points, and close with a strategic question."
+            "Write strictly 2 concise, thoughtful paragraphs: paragraph 1 summarizes what happened cleanly; "
+            "paragraph 2 explains the engineering or business impact. Keep conclusion blank or integrate into paragraph 2."
         ),
     },
     {
-        "id": "engineer_deep_dive",
-        "label": "Engineering Breakdown",
+        "id": "one_para_question_link",
+        "label": "Single Paragraph + Open Question + Link",
         "guidance": (
-            "Write a Practical Engineering Breakdown for AI builders. Open with a concrete technical bottleneck or shift, "
-            "explain how the mechanism/release works in plain technical prose, and highlight real architecture or deployment trade-offs."
+            "Write ONE tight, high-signal paragraph combining context and takeaway, then write one sharp "
+            "question for peers in `conclusion`. Short, punchy, native LinkedIn feel."
         ),
     },
     {
-        "id": "contrarian_perspective",
-        "label": "Industry Shift Analysis",
+        "id": "question_first_bullets",
+        "label": "Question Hook + 3 Bullet Takeaways",
         "guidance": (
-            "Write an Analytical Industry Perspective. Contrast a common market assumption with what this verified announcement "
-            "actually proves, keep the tone calm and evidence-led, and avoid hype."
+            "Open with a sharp industry question in `conclusion`, follow with a 1-sentence setup in `opening_hook`, "
+            "and place 3 crisp factual bullets in `key_points`."
         ),
     },
     {
-        "id": "builder_playbook",
-        "label": "Builder Playbook",
+        "id": "link_mid_analysis",
+        "label": "Headline + Early Link + Engineering Deep Dive",
         "guidance": (
-            "Write an Actionable Adoption Checklist. Frame why the update matters in practice, then distill 3 concrete "
-            "watchouts or next steps for product/engineering teams inside key_points."
+            "Write a bold 1-sentence opening hook, then explain the technical details (`explanation`) and practical "
+            "trade-offs (`insight`) so readers see the source link right after the announcement hook."
         ),
     },
     {
-        "id": "signal_and_impact",
-        "label": "Signal & Impact Note",
+        "id": "numbered_playbook",
+        "label": "Numbered Builder Checklist + Link + Question",
         "guidance": (
-            "Write a tight Signal-and-Impact Briefing. Lead directly with the verified news fact in the opening line, "
-            "keep explanation crisp and factual, and distill a clear one-sentence Bottom Line insight."
+            "Lead with a practical observation, explain briefly, and distill 3 concrete numbered action items "
+            "for AI teams inside `key_points`."
         ),
     },
     {
-        "id": "concise_editorial_note",
-        "label": "Concise Editorial Narrative",
+        "id": "contrarian_shift",
+        "label": "Assumption vs Verified Evidence",
         "guidance": (
-            "Write a crisp, human editorial essay in short readable paragraphs without section labels—thoughtful, restrained, "
-            "and focused on why the shift matters long term."
+            "Challenge a common industry assumption in `opening_hook`, contrast with the verified facts in `explanation`, "
+            "and share one grounded industry shift in `insight`."
+        ),
+    },
+    {
+        "id": "micro_note",
+        "label": "Short Native Micro-Note + Link + Question",
+        "guidance": (
+            "Write a super clean, ultra-concise 2-sentence editorial note (`opening_hook` + `insight`) with a crisp "
+            "discussion prompt in `conclusion`."
+        ),
+    },
+    {
+        "id": "signal_briefing",
+        "label": "Signal / Impact / Bottom Line Brief",
+        "guidance": (
+            "Distill the news into Signal (`opening_hook`), Impact (`explanation`), and Bottom line (`insight`) in crisp "
+            "executive phrasing."
         ),
     },
 ]
 
 
 def select_linkedin_template(workflow_id: str, template_override: Optional[str] = None) -> dict[str, str]:
-    if template_override:
-        for tmpl in LINKEDIN_TEMPLATES:
-            if tmpl["id"] == template_override:
-                return tmpl
-    seed = f"{datetime.now(timezone.utc).date().isoformat()}:{workflow_id}"
-    idx = int(hashlib.sha256(seed.encode("utf-8")).hexdigest()[:8], 16) % len(LINKEDIN_TEMPLATES)
-    return LINKEDIN_TEMPLATES[idx]
+    return BrainManagerAgent().pick_fresh_linkedin_template(
+        workflow_id=workflow_id,
+        available_templates=LINKEDIN_TEMPLATES,
+        template_override=template_override,
+    )
 
 
 class LinkedInPostOutput(BaseModel):
@@ -100,63 +114,102 @@ def _format_linkedin_post(
     parsed: LinkedInPostOutput,
     template_id: str,
     url: str,
+    source_name: str,
     tags: list[str],
 ) -> str:
     hook = _strip_emojis(parsed.opening_hook)
     explanation = _strip_emojis(parsed.explanation)
     insight = _strip_emojis(parsed.insight)
     conclusion = _strip_emojis(parsed.conclusion)
+    tag_line = " ".join(tags)
     points = [_strip_emojis(p).lstrip("-•*0123456789. ") for p in (parsed.key_points or []) if _strip_emojis(p)][:3]
     if not points and insight:
         points = [s.strip() for s in re.split(r"(?<=[.!?])\s+", insight) if s.strip()][:3]
 
-    if template_id == "executive_briefing":
-        bullets = "\n".join(f"- {p}" for p in points) if points else f"- {insight}"
-        sections = [hook, explanation, f"Key Takeaways:\n{bullets}", conclusion, f"Source: {url}", " ".join(tags)]
-    elif template_id == "engineer_deep_dive":
+    if template_id == "two_para_link":
         sections = [
-            hook,
-            f"What changed:\n{explanation}",
-            f"Engineering implications:\n{insight}",
-            conclusion,
-            f"Reference: {url}",
-            " ".join(tags),
-        ]
-    elif template_id == "contrarian_perspective":
-        sections = [
-            hook,
-            f"What the verified evidence shows:\n{explanation}",
+            f"{hook} {explanation}".strip(),
             insight,
-            conclusion,
-            f"Source: {url}",
-            " ".join(tags),
+            f"Full report ({source_name}): {url}",
+            tag_line,
         ]
-    elif template_id == "builder_playbook":
+    elif template_id == "one_para_question_link":
+        sections = [
+            f"{hook} {explanation} {insight}".strip(),
+            conclusion,
+            f"{url}\n\n{tag_line}",
+        ]
+    elif template_id == "question_first_bullets":
+        bullets = "\n".join(f"- {p}" for p in points) if points else f"- {insight}"
+        sections = [
+            conclusion or hook,
+            f"{hook}\n\n{bullets}",
+            f"Details via {source_name}: {url}",
+            tag_line,
+        ]
+    elif template_id == "link_mid_analysis":
+        sections = [
+            hook,
+            f"Announcement ({source_name}): {url}",
+            f"Why it matters:\n{explanation}\n\n{insight}",
+            f"{conclusion}\n\n{tag_line}" if conclusion else tag_line,
+        ]
+    elif template_id == "numbered_playbook":
         numbered = "\n".join(f"{i}. {p}" for i, p in enumerate(points, start=1)) if points else f"1. {insight}"
-        sections = [hook, explanation, f"What AI teams should watch:\n{numbered}", conclusion, f"Read more: {url}", " ".join(tags)]
-    elif template_id == "signal_and_impact":
-        sections = [hook, explanation, f"Bottom line: {insight} {conclusion}".strip(), f"Source: {url}", " ".join(tags)]
+        sections = [
+            hook,
+            explanation,
+            f"What AI teams should watch:\n{numbered}",
+            f"{conclusion} ({url})" if conclusion else url,
+            tag_line,
+        ]
+    elif template_id == "contrarian_shift":
+        sections = [
+            hook,
+            f"What the verified details show ({url}):\n{explanation}",
+            f"{insight}\n\n{conclusion}".strip(),
+            tag_line,
+        ]
+    elif template_id == "micro_note":
+        sections = [
+            hook,
+            f"{insight} — {source_name} ({url})",
+            conclusion,
+            tag_line,
+        ]
+    elif template_id == "signal_briefing":
+        sections = [
+            f"Signal: {hook}",
+            f"Impact: {explanation}",
+            f"Bottom line: {insight}",
+            f"Read more: {url} | {tag_line}",
+        ]
     else:
-        sections = [hook, explanation, insight, conclusion, f"Source: {url}", " ".join(tags)]
+        sections = [hook, explanation, insight, f"{conclusion} {url}".strip(), tag_line]
 
     return "\n\n".join(s for s in sections if s)
 
 
 LINKEDIN_SYSTEM_PROMPT = """You are a senior LinkedIn technology writer crafting original posts from verified AI research.
 RULES:
-1. Follow the requested Editorial Template strictly for structure, tone, and pacing.
+1. Follow the requested Editorial Template strictly for structure, tone, and pacing so posts do NOT look repetitive.
 2. Natural, human-like professional writing. No emojis. No buzzword fluff, hype, or clickbait.
 3. Ground every claim strictly in verified claims and research summary; never invent metrics.
-4. Populate 2-3 concise factual bullets in key_points and 3-5 relevant hashtags."""
+4. Populate 2-3 concise factual points in key_points and 3-5 relevant hashtags."""
 
 
 class LinkedInContentAgent:
-    """AGENT 5: Generates varied, professional LinkedIn content grounded in verified research."""
+    """AGENT 5: Generates non-repetitive, varied professional LinkedIn content grounded in verified research."""
 
     name = "LinkedInContentAgent"
 
-    def __init__(self, content_repo: ContentRepository | None = None):
+    def __init__(
+        self,
+        content_repo: ContentRepository | None = None,
+        brain_manager: BrainManagerAgent | None = None,
+    ):
         self.content_repo = content_repo or ContentRepository()
+        self.brain = brain_manager or BrainManagerAgent()
         self.settings = get_settings()
 
     def run(
@@ -171,7 +224,12 @@ class LinkedInContentAgent:
     ) -> dict[str, Any]:
         fallbacks: list[str] = []
         url = selected_topic["source_url"]
-        template = select_linkedin_template(workflow_id, template_override=template_override)
+        source_name = selected_topic.get("source_name") or "Source"
+        template = self.brain.pick_fresh_linkedin_template(
+            workflow_id=workflow_id,
+            available_templates=LINKEDIN_TEMPLATES,
+            template_override=template_override,
+        )
 
         try:
             gemini = GeminiService()
@@ -190,13 +248,13 @@ class LinkedInContentAgent:
                     "template_label": template["label"],
                     "template_guidance": template["guidance"],
                     "headline": selected_topic["article_title"],
-                    "source_name": selected_topic["source_name"],
+                    "source_name": source_name,
                     "url": url,
                     "summary": research_notes.get("research_summary", ""),
                     "claims": str(verified_claims),
                     "feedback": revision_feedback or "None",
                 },
-                temperature=0.4,
+                temperature=0.45,
             )
         except Exception as exc:
             if not test_mode:
@@ -205,11 +263,12 @@ class LinkedInContentAgent:
             fallbacks.append("test_mode_gemini_linkedin_mock")
             parsed = LinkedInPostOutput(
                 post_title=selected_topic["article_title"],
-                opening_hook=f"A noteworthy engineering development from {selected_topic['source_name']}: {selected_topic['article_title']}.",
+                opening_hook=f"A noteworthy engineering development from {source_name}: {selected_topic['article_title']}.",
                 explanation=research_notes.get("research_summary", selected_topic["article_title"]),
                 key_points=[
-                    f"Reported by {selected_topic['source_name']} with primary source attribution.",
+                    f"Reported by {source_name} with primary source attribution.",
                     "Requires reproducible evaluation against production workloads.",
+                    "Demonstrates practical engineering trade-offs over hype.",
                 ],
                 insight="For AI engineering teams, verified source grounding and reproducible benchmarks remain critical before adopting new tooling in production.",
                 conclusion="How is your team evaluating these developments in practice?",
@@ -217,7 +276,7 @@ class LinkedInContentAgent:
             )
 
         tags = [t if t.startswith("#") else f"#{t}" for t in parsed.hashtags][:5] or ["#AI", "#TechNews"]
-        full_post = _format_linkedin_post(parsed, template["id"], url, tags)
+        full_post = _format_linkedin_post(parsed, template["id"], url, source_name, tags)
         fp = hashlib.sha256(full_post.encode("utf-8")).hexdigest()
 
         saved = self.content_repo.upsert_generated_content(
@@ -229,6 +288,7 @@ class LinkedInContentAgent:
             hashtags=tags,
             content_fingerprint=fp,
             content_status="DRAFT",
+            image_metadata={"template_style": template["id"]},
         )
         out_file = self.settings.generated_content_dir / f"{workflow_id}_linkedin.txt"
         out_file.write_text(full_post, encoding="utf-8")

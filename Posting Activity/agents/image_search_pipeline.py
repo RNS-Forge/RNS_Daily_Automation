@@ -30,43 +30,75 @@ BLOCKED_IMAGE_PATTERNS = (
     "depositphotos",
     "123rf",
     "dreamstime",
+    "vecteezy",
+    "stock.adobe.com",
     "watermark",
     "favicon",
     "sprite",
     "avatar",
     "1x1",
     "pixel.gif",
+    "gstatic.com",
+    "google.com/images",
+    "googleusercontent.com/images/branding",
 )
 
 
 class SearchQueryPlan(BaseModel):
     queries: list[str] = Field(
         ...,
-        description="2-3 concise 2-4 word visual search queries suitable for stock/open image search",
+        description="2-3 concise 2-4 word visual search queries suitable for Google Images",
     )
     ideal_visual_description: str = Field(
         ...,
-        description="Short description of what a relevant professional LinkedIn/X image should depict",
+        description="Short description of what an accurate LinkedIn/X image should depict",
     )
 
 
 class ImageMatchEvaluation(BaseModel):
     best_index: int = Field(default=0, ge=0, description="0-based index of the best matching image")
-    is_suitable: bool = Field(..., description="True if professional, clean, watermark-free, and relevant")
+    is_suitable: bool = Field(..., description="True if accurate, clean, watermark-free, and directly relevant")
     relevance_score: int = Field(..., ge=0, le=100)
     reason: str = Field(..., description="Short explanation of why the selected image matches or fails")
 
 
-class ImageFinder:
-    """FINDER: Searches source article metadata + open web image search using Google Chrome."""
+class GoogleImageFinderAgent:
+    """FINDER AGENT: Searches Google Images + official article hero image using Chrome."""
 
-    name = "ImageFinder"
+    name = "GoogleImageFinderAgent"
+
+    def _extract_google_image_urls(self, html: str) -> list[str]:
+        """Extract high-resolution image URLs from Google Images HTML & inline JSON."""
+        found: list[str] = []
+        seen: set[str] = set()
+
+        def _push(raw_u: str) -> None:
+            u = (raw_u or "").replace("\\u003d", "=").replace("\\u0026", "&").replace("\\/", "/").strip()
+            if not u.startswith("http"):
+                return
+            if any(bad in u.lower() for bad in BLOCKED_IMAGE_PATTERNS):
+                return
+            if u not in seen:
+                seen.add(u)
+                found.append(u)
+
+        # 1. Embedded original high-res image URLs inside Google Images script payloads
+        for match in re.findall(r'\["(https://[^"\\]+?\.(?:jpg|jpeg|png|webp)(?:\?[^"\\]*)?)",\s*\d{3,4},\s*\d{3,4}\]', html, flags=re.IGNORECASE):
+            _push(match)
+
+        # 2. Fallback image elements present in rendered DOM
+        soup = BeautifulSoup(html, "lxml")
+        for img in soup.find_all("img"):
+            src = img.get("data-src") or img.get("data-iurl") or img.get("src") or ""
+            _push(src)
+
+        return found
 
     def find_candidates(
         self,
         source_url: str,
         queries: list[str],
-        max_total: int = 10,
+        max_total: int = 12,
     ) -> list[dict[str, str]]:
         chrome = ChromeBrowserTool()
         candidates: list[dict[str, str]] = []
@@ -90,8 +122,23 @@ class ImageFinder:
                 }
             )
 
-        # 1. Check original article page for og:image / twitter:image / hero image
-        if source_url and source_url.startswith("http"):
+        # 1. Google Images search (primary source)
+        for q in queries[:2]:
+            google_img_url = f"https://www.google.com/search?q={quote_plus(q)}&tbm=isch&udm=2&hl=en"
+            try:
+                res = chrome.fetch_page(google_img_url, wait_ms=2200, retries=0)
+                if res.blocked_reason:
+                    logger.warning("Google Images gate detected (%s); skipping query '%s'.", res.blocked_reason, q)
+                    continue
+                for img_u in self._extract_google_image_urls(res.html):
+                    _add(img_u, alt=q, origin="google_images_chrome", query=q)
+                    if len(candidates) >= max_total:
+                        return candidates
+            except Exception as exc:
+                logger.warning("Google Images search failed for '%s': %s", q, exc)
+
+        # 2. Official article og:image / twitter:image hero visual (grounded in the news source)
+        if source_url and source_url.startswith("http") and len(candidates) < max_total:
             try:
                 page = chrome.fetch_page(source_url, wait_ms=1200, retries=0)
                 if not page.blocked_reason:
@@ -110,66 +157,10 @@ class ImageFinder:
             except Exception as exc:
                 logger.debug("Article image meta scan skipped for %s: %s", source_url, exc)
 
-        # 2. Search Openverse in Google Chrome (CC/open-licensed images)
-        for q in queries[:2]:
-            search_url = f"https://openverse.org/search/image?q={quote_plus(q)}"
-            try:
-                res = chrome.fetch_page(search_url, wait_ms=2200, retries=0)
-                if res.blocked_reason:
-                    logger.warning("Openverse blocked: %s", res.blocked_reason)
-                    continue
-                soup = BeautifulSoup(res.html, "lxml")
-                for img in soup.find_all("img"):
-                    src = img.get("src") or ""
-                    alt = img.get("alt") or q
-                    if not src.startswith("http"):
-                        continue
-                    # Resolve full-resolution Openverse image URL when possible
-                    ov_match = re.search(r"/v1/images/([0-9a-fA-F-]+)/thumb", src)
-                    full_src = src
-                    if ov_match:
-                        img_id = ov_match.group(1)
-                        resolved = self._resolve_openverse_full_url(img_id)
-                        if resolved:
-                            full_src = resolved
-                    _add(full_src, alt=alt, origin="openverse_chrome", query=q)
-                    if len(candidates) >= max_total:
-                        return candidates
-            except Exception as exc:
-                logger.warning("Openverse search failed for '%s': %s", q, exc)
-
-        # 3. Secondary Wikimedia Commons MediaSearch in Chrome if needed
-        if len(candidates) < 4 and queries:
-            q = queries[0]
-            wiki_url = (
-                "https://commons.wikimedia.org/w/index.php?"
-                f"search={quote_plus(q)}&title=Special:MediaSearch&type=image"
-            )
-            try:
-                res = chrome.fetch_page(wiki_url, wait_ms=2200, retries=0)
-                if not res.blocked_reason:
-                    soup = BeautifulSoup(res.html, "lxml")
-                    for img in soup.find_all("img"):
-                        src = img.get("src") or ""
-                        if "upload.wikimedia.org" in src:
-                            _add(src, alt=img.get("alt") or q, origin="wikimedia_chrome", query=q)
-                            if len(candidates) >= max_total:
-                                break
-            except Exception as exc:
-                logger.debug("Wikimedia search skipped for '%s': %s", q, exc)
-
         return candidates[:max_total]
 
-    def _resolve_openverse_full_url(self, image_id: str) -> Optional[str]:
-        try:
-            with httpx.Client(timeout=6.0) as client:
-                r = client.get(f"https://api.openverse.org/v1/images/{image_id}/")
-                if r.status_code == 200:
-                    data = r.json()
-                    return data.get("url") or data.get("thumbnail")
-        except Exception:
-            pass
-        return None
+
+ImageFinder = GoogleImageFinderAgent
 
 
 class ImageChecker:
@@ -257,8 +248,8 @@ class ImageMatcher:
             best["match_reason"] = "Selected top technically verified candidate in test mode."
             return best
 
-        # Minimal API calls: inspect top 2 candidates in a SINGLE batched Gemini Vision request
-        batch = checked_candidates[:2]
+        # Inspect top 4 candidates in a SINGLE batched Gemini Vision request for strict topic accuracy
+        batch = checked_candidates[:4]
         try:
             llm = GeminiService().build_chat_model().with_structured_output(ImageMatchEvaluation)
             content_parts: list[dict[str, Any]] = [
@@ -266,12 +257,13 @@ class ImageMatcher:
                     "type": "text",
                     "text": (
                         f"Evaluate these {len(batch)} candidate image(s) (index 0 to {len(batch)-1}) "
-                        f"for a LinkedIn and X post.\n"
+                        f"for a LinkedIn/X post.\n"
                         f"Topic Headline: {headline}\n"
                         f"Summary: {summary[:350]}\n"
                         f"Desired Visual: {ideal_visual}\n"
-                        "Pick best_index of the cleanest, watermark-free, most relevant visual. "
-                        "Set is_suitable=true and relevance_score (0-100)."
+                        "STRICT ACCURACY RULE: Pick best_index ONLY if the image directly represents this specific topic/company/technology, "
+                        "has NO watermarks, NO generic robot faces/clipart, and NO unrelated portraits/memes. "
+                        "If none match accurately, set is_suitable=false and relevance_score < 60."
                     ),
                 }
             ]
@@ -294,20 +286,28 @@ class ImageMatcher:
 
             ev: ImageMatchEvaluation = llm.invoke([HumanMessage(content=content_parts)])
             chosen_idx = min(max(0, ev.best_index), len(batch) - 1)
-            if ev.is_suitable and ev.relevance_score >= 55:
+            if ev.is_suitable and ev.relevance_score >= 72:
                 chosen = dict(batch[chosen_idx])
                 chosen["match_score"] = ev.relevance_score
                 chosen["match_reason"] = ev.reason
                 return chosen
+            logger.info(
+                "Strict ImageMatcher rejected batch (is_suitable=%s, score=%s, reason=%s).",
+                ev.is_suitable,
+                ev.relevance_score,
+                ev.reason,
+            )
+            return None
         except Exception as exc:
             logger.warning("Batched Gemini vision match check failed: %s", exc)
-
-        # Deterministic metadata fallback if Gemini vision failed or candidates scored low
-        article_meta = [c for c in checked_candidates if c.get("origin") == "article_meta"]
-        chosen = dict(article_meta[0] if article_meta else checked_candidates[0])
-        chosen["match_score"] = 60
-        chosen["match_reason"] = "Selected highest-priority verified candidate after vision check fallback."
-        return chosen
+            # Only trust official article hero og:image if Vision API itself failed; never pick unverified Google thumbnails
+            article_meta = [c for c in checked_candidates if c.get("origin") == "article_meta"]
+            if article_meta:
+                chosen = dict(article_meta[0])
+                chosen["match_score"] = 68
+                chosen["match_reason"] = "Selected verified official article hero image after vision API error."
+                return chosen
+            return None
 
 
 class ImageSearchManager:
@@ -332,24 +332,24 @@ class ImageSearchManager:
         test_mode: bool = False,
     ) -> SearchQueryPlan:
         settings = get_settings()
+        stopwords = {"the", "and", "for", "with", "that", "this", "from", "into", "over", "new", "how", "are", "your", "why"}
+        words = [
+            w for w in re.sub(r"[^a-zA-Z0-9\s]", "", headline).split()
+            if len(w) > 2 and w.lower() not in stopwords
+        ]
+        primary_q = " ".join(words[:5]) or headline[:50].strip()
+        refined_q = f"{' '.join(words[:3])} official" if len(words) >= 2 else primary_q
         if test_mode or settings.MINIMAL_API_CALLS:
-            stopwords = {"the", "and", "for", "with", "that", "this", "from", "into", "over", "new", "how", "are", "your"}
-            words = [
-                w for w in re.sub(r"[^a-zA-Z0-9\s]", "", headline).split()
-                if len(w) > 2 and w.lower() not in stopwords
-            ][:4]
-            q = " ".join(words) or "artificial intelligence technology"
             return SearchQueryPlan(
-                queries=[q, "artificial intelligence technology"],
-                ideal_visual_description=f"Clean technology visual representing {headline}",
+                queries=[primary_q, refined_q],
+                ideal_visual_description=f"Official or topic-specific technology visual depicting {headline}",
             )
 
         try:
             return GeminiService().invoke_structured(
                 system_prompt=(
-                    "Generate 2-3 concise 2-4 word visual search queries (no quotes, no punctuation) "
-                    "to find a clean, professional technology photo or illustration on open image search "
-                    "for this AI news topic."
+                    "Generate 2 concise topic-specific Google Images search queries (no generic stock words, no punctuation) "
+                    "to find an accurate visual directly matching this exact news topic."
                 ),
                 user_prompt="Headline: {headline}\nSummary: {summary}",
                 schema=SearchQueryPlan,
@@ -357,8 +357,8 @@ class ImageSearchManager:
             )
         except Exception:
             return SearchQueryPlan(
-                queries=["artificial intelligence technology", "software engineering abstract"],
-                ideal_visual_description=f"Professional AI technology illustration for {headline}",
+                queries=[primary_q, refined_q],
+                ideal_visual_description=f"Topic-specific visual directly depicting {headline}",
             )
 
     def run(
@@ -374,22 +374,13 @@ class ImageSearchManager:
 
         with tempfile.TemporaryDirectory(prefix=f"imgsearch_{workflow_id}_") as tmp:
             tmp_dir = Path(tmp)
-            # Round 1: article + planned queries
+            # Round 1: Google Images + official article hero image
             candidates = self.finder.find_candidates(
                 source_url=source_url,
                 queries=plan.queries,
-                max_total=10,
+                max_total=12,
             )
-            checked = self.checker.check_and_download(candidates, temp_dir=tmp_dir, max_checked=5)
-
-            # Round 2: broaden to general AI technology query if Round 1 had no valid images
-            if not checked:
-                broad_candidates = self.finder.find_candidates(
-                    source_url="",
-                    queries=["artificial intelligence", "neural network technology"],
-                    max_total=8,
-                )
-                checked = self.checker.check_and_download(broad_candidates, temp_dir=tmp_dir, max_checked=4)
+            checked = self.checker.check_and_download(candidates, temp_dir=tmp_dir, max_checked=6)
 
             matched = self.matcher.select_best_match(
                 checked_candidates=checked,
@@ -397,9 +388,28 @@ class ImageSearchManager:
                 summary=summary,
                 ideal_visual=plan.ideal_visual_description,
                 test_mode=test_mode,
-            )
+            ) if checked else None
+
+            # Round 2: if Round 1 had no strictly accurate match (>=72), refine topic-specific Google Images query
             if not matched:
-                raise RuntimeError("No candidate image passed Finder -> Checker -> Matcher pipeline.")
+                top_words = " ".join(plan.queries[0].split()[:3]) or headline[:40]
+                broad_candidates = self.finder.find_candidates(
+                    source_url="",
+                    queries=[f"{top_words} screenshot diagram", f"{top_words} announcement"],
+                    max_total=10,
+                )
+                checked = self.checker.check_and_download(broad_candidates, temp_dir=tmp_dir, max_checked=4)
+                if checked:
+                    matched = self.matcher.select_best_match(
+                        checked_candidates=checked,
+                        headline=headline,
+                        summary=summary,
+                        ideal_visual=plan.ideal_visual_description,
+                        test_mode=test_mode,
+                    )
+
+            if not matched:
+                raise RuntimeError("No candidate image passed strict Google Images -> Checker -> Accuracy Matcher (>=72) pipeline.")
 
             dest = build_dated_image_path(downloads_dir=settings.downloads_dir)
             with Image.open(matched["temp_path"]) as im:
@@ -410,7 +420,7 @@ class ImageSearchManager:
             "local_path": dest,
             "width": w,
             "height": h,
-            "provider": "browser_image_search",
+            "provider": "google_image_search",
             "source_image_url": matched["url"],
             "origin": matched["origin"],
             "match_score": matched.get("match_score", 0),

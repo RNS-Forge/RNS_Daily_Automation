@@ -63,6 +63,21 @@ def test_smtp_email_reporting_and_failure_recovery(tmp_path):
     built = report_svc.build_report(state, [{"agent_name": "TrendDiscoveryAgent", "execution_status": "COMPLETED", "execution_duration": 1.2, "retry_count": 0}])
     assert built["subject"] == "AI Content Automation - Execution Report - wf-email-1"
     assert "SUCCESS" in built["text_body"]
+    assert "[X RESULT]" in built["text_body"]
+
+    li_only_report = report_svc.build_report(
+        {
+            **state,
+            "workflow_id": "wf-li-only-1",
+            "command": "linkedin",
+            "selected_platforms": ["linkedin"],
+            "x_content": {},
+            "x_publication_status": "NOT_STARTED",
+        },
+        [],
+    )
+    assert "[X RESULT]" not in li_only_report["text_body"]
+    assert "X Result (NOT_STARTED)" not in li_only_report["html_body"]
 
     email_svc = EmailService()
     email_svc.settings.SMTP_HOST = "smtp.example.com"
@@ -84,3 +99,97 @@ def test_smtp_email_reporting_and_failure_recovery(tmp_path):
         )
         assert res["delivery_status"] == "SENT"
         assert res["attempt_count"] == 2
+
+
+def test_x_tagui_publisher_script_generation_and_status(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from PIL import Image
+    from config.settings import reset_settings_cache
+    from publishers.x_tagui_publisher import build_x_tag_script
+
+    img = tmp_path / "card.png"
+    Image.new("RGB", (600, 400), color=(15, 60, 120)).save(img)
+
+    script = build_x_tag_script(
+        text="Line one\nLine two #AI",
+        image_path=str(img),
+        wait_load_seconds=10,
+        wait_upload_seconds=20,
+    )
+    assert "https://x.com/home" in script
+    assert "click //main//textarea[@aria-multiline='true']" in script
+    assert "TEXTBOX_CLICKED" in script
+    assert "type //main//textarea[@aria-multiline='true'] as Line one[enter]Line two #AI" in script
+    assert "upload main div[data-truncated-item] input[type=file] as " in script
+    assert "wait 20" in script
+    assert "IMAGE_ATTACHED" in script
+
+    monkeypatch.setenv("X_API_KEY", "")
+    monkeypatch.setenv("X_USE_TAGUI", "true")
+    monkeypatch.setattr("config.settings.PROJECT_ROOT", tmp_path)
+    reset_settings_cache()
+
+    x_repo = MagicMock()
+    x_repo.get_publication.return_value = None
+    x_repo.has_published_fingerprint.return_value = False
+    x_pub = XPublisher(pub_repo=x_repo)
+
+    with (
+        patch("publishers.x_tagui_publisher.shutil.which", return_value="C:\\tagui\\src\\tagui.cmd"),
+        patch(
+            "publishers.x_tagui_publisher.subprocess.run",
+            return_value=SimpleNamespace(returncode=0, stdout="Post published successfully\n", stderr=""),
+        ),
+    ):
+        res_ok = x_pub.publish("wf-tagui-1", "cid-1", "Line one\nLine two #AI", image_path=str(img), test_mode=False)
+    assert res_ok["publication_status"] == "PUBLISHED"
+    assert res_ok["external_post_id"] == "tagui-wf-tagui"
+
+    with patch("publishers.x_tagui_publisher.shutil.which", return_value=None):
+        res_missing = x_pub.publish("wf-tagui-2", "cid-2", "Another post #AI", test_mode=False)
+    assert res_missing["publication_status"] == "MANUAL_PENDING"
+
+    reset_settings_cache()
+
+
+def test_sync_x_tagui_publishes_approved_pending_ec2_x_drafts(tmp_path, monkeypatch):
+    import main as cli_main
+    from config.settings import reset_settings_cache
+
+    monkeypatch.setattr("config.settings.PROJECT_ROOT", tmp_path)
+    reset_settings_cache()
+
+    fake_pub_repo = MagicMock()
+    fake_pub_repo.get_pending_x_publications.return_value = [
+        {
+            "workflow_id": "wf-ec2-x-1",
+            "content_id": "cid-x-1",
+            "post_content": "Approved EC2 tweet #AI",
+            "image_path": "/app/downloads/missing_on_windows.png",
+            "image_metadata": {"source_image_url": ""},
+            "approval_status": "APPROVE_BOTH",
+        }
+    ]
+    fake_wf_repo = MagicMock()
+    fake_wf_repo.get_workflow.return_value = {
+        "workflow_id": "wf-ec2-x-1",
+        "workflow_status": "PARTIAL_SUCCESS",
+        "overall_result": "PARTIAL_SUCCESS",
+        "state_snapshot": {"linkedin_publication_status": "PUBLISHED"},
+    }
+    fake_x_pub = MagicMock()
+    fake_x_pub.publish.return_value = {"publication_status": "PUBLISHED", "external_post_id": "tagui-wf-ec2-x"}
+
+    with (
+        patch("repositories.publication_repository.PublicationRepository", return_value=fake_pub_repo),
+        patch("main.WorkflowRepository", return_value=fake_wf_repo),
+        patch("main.XPublisher", return_value=fake_x_pub),
+    ):
+        rc = cli_main.cmd_sync_x_tagui(test_mode=False)
+
+    assert rc == 0
+    fake_x_pub.publish.assert_called_once()
+    fake_wf_repo.update_workflow.assert_called_once()
+    assert fake_wf_repo.update_workflow.call_args.kwargs["workflow_status"] == "COMPLETED"
+    assert fake_wf_repo.update_workflow.call_args.kwargs["overall_result"] == "SUCCESS"
+    reset_settings_cache()

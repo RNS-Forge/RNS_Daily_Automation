@@ -94,8 +94,42 @@ def test_image_search_manager_orchestrates_finder_checker_matcher(tmp_path, monk
         test_mode=True,
     )
 
-    assert out["provider"] == "browser_image_search"
+    assert out["provider"] == "google_image_search"
     assert out["local_path"].is_file()
     assert out["local_path"].parent == tmp_path / "downloads"
     assert out["match_score"] == 92
+
+    # Verify Google Images JSON/HTML high-res extraction skips watermarked/UI domains
+    sample_html = (
+        '<script>AF_initDataCallback(["https://example.org/ai-chip.jpg", 1200, 800], '
+        '["https://www.shutterstock.com/blocked.jpg", 1000, 600]);</script>'
+        '<img src="https://cdn.example.com/diagram.png" />'
+        '<img src="https://ssl.gstatic.com/ui/logo.png" />'
+    )
+    urls = ImageFinder()._extract_google_image_urls(sample_html)
+    assert "https://example.org/ai-chip.jpg" in urls
+    assert "https://cdn.example.com/diagram.png" in urls
+    assert all("shutterstock" not in u and "gstatic" not in u for u in urls)
+
+    # Verify strict ImageMatcher rejects low-score/unrelated images cleanly without blind fallback
+    from types import SimpleNamespace
+    cand_img = tmp_path / "unrelated.png"
+    Image.new("RGB", (800, 500), color=(90, 90, 90)).save(cand_img)
+    mock_structured = MagicMock()
+    mock_structured.invoke.return_value = SimpleNamespace(
+        best_index=0, is_suitable=False, relevance_score=40, reason="Unrelated generic visual."
+    )
+    mock_chat = MagicMock()
+    mock_chat.with_structured_output.return_value = mock_structured
+    mock_gem = MagicMock()
+    mock_gem.build_chat_model.return_value = mock_chat
+    with patch("agents.image_search_pipeline.GeminiService", return_value=mock_gem):
+        rejected = ImageMatcher().select_best_match(
+            checked_candidates=[{"url": "https://example.com/u.png", "alt": "u", "temp_path": cand_img, "width": 800, "height": 500}],
+            headline="OpenAI GPT-5 Release",
+            summary="Model architecture update.",
+            ideal_visual="OpenAI GPT-5 chart",
+            test_mode=False,
+        )
+    assert rejected is None
     reset_settings_cache()

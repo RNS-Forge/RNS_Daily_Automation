@@ -151,9 +151,9 @@ class ImageCreationAgent:
         prep_fallbacks = list(fallbacks or [])
         headline = selected_topic["article_title"]
         summary = research_notes.get("research_summary", headline)
-        primary = (provider_override or self.settings.IMAGE_PROVIDER or "browser_search").lower()
+        primary = (provider_override or self.settings.IMAGE_PROVIDER or "google_search").lower()
 
-        if primary == "browser_search":
+        if primary in ("google_search", "browser_search"):
             try:
                 res = ImageSearchManager().run(
                     workflow_id=workflow_id,
@@ -164,9 +164,9 @@ class ImageCreationAgent:
                 )
                 return self.finalize_asset(
                     workflow_id=workflow_id,
-                    prompt_used=f"Browser search queries: {res['queries']} | Match: {res['match_reason']}",
+                    prompt_used=f"Google Image queries: {res['queries']} | Match: {res['match_reason']}",
                     local_path=res["local_path"],
-                    provider="browser_image_search",
+                    provider=res.get("provider", "google_image_search"),
                     fallbacks=prep_fallbacks,
                     status_override="GENERATED",
                     extra_metadata={
@@ -177,9 +177,19 @@ class ImageCreationAgent:
                     },
                 )
             except Exception as exc:
-                logger.warning("browser_search failed (%s); falling back to %s.", exc, self.settings.IMAGE_FALLBACK_PROVIDER)
-                prep_fallbacks.append(f"browser_search_fallback:{exc}")
-                primary = self.settings.IMAGE_FALLBACK_PROVIDER or "editorial_pillow"
+                logger.warning("Google image search failed (%s).", exc)
+                prep_fallbacks.append(f"google_search_failed:{exc}")
+                if not self.settings.ALLOW_GENERATED_IMAGES or (self.settings.IMAGE_FALLBACK_PROVIDER or "none").lower() in ("", "none"):
+                    if self.settings.ALLOW_TEXT_ONLY_IF_IMAGE_FAILS:
+                        prep_fallbacks.append("text_only_no_generated_image")
+                        return {
+                            "image_path": None,
+                            "image_metadata": {"error": str(exc)},
+                            "image_status": "SKIPPED_NO_MATCH",
+                            "fallbacks": prep_fallbacks,
+                        }
+                    raise RuntimeError(f"IMAGE_SEARCH_FAILED: {exc}") from exc
+                primary = self.settings.IMAGE_FALLBACK_PROVIDER
 
         if plan is None:
             plan, extra_fb = self.prepare_prompt(selected_topic, research_notes, test_mode=test_mode)

@@ -75,6 +75,12 @@ class ReportingService:
         retry_count = state.get("retry_count", 0)
         img_path = state.get("image_path") or "N/A"
         img_status = state.get("image_status", "NOT_STARTED")
+        cmd_lower = (state.get("command") or "").lower()
+        selected_platforms = state.get("selected_platforms") or (
+            ["linkedin"] if cmd_lower == "linkedin" else (["x"] if cmd_lower == "twitter" else ["linkedin", "x"])
+        )
+        show_linkedin = ("linkedin" in selected_platforms) or li_content != "Not generated" or li_status != "NOT_STARTED"
+        show_x = ("x" in selected_platforms) or x_content != "Not generated" or x_status != "NOT_STARTED"
 
         # Plain-text version
         agent_lines = []
@@ -83,6 +89,28 @@ class ReportingService:
                 f"- {log.get('agent_name')}: {log.get('execution_status')} | "
                 f"duration={log.get('execution_duration', 0):.2f}s | retries={log.get('retry_count', 0)}"
                 + (f" | error={log.get('error_message')}" if log.get("error_message") else "")
+            )
+
+        platform_text_lines: list[str] = []
+        if show_linkedin:
+            platform_text_lines.extend(
+                [
+                    "[LINKEDIN RESULT]",
+                    f"Publication Status: {li_status}",
+                    f"Publication URL: {li_url}",
+                    f"Post Content:\n{li_content}",
+                    "",
+                ]
+            )
+        if show_x:
+            platform_text_lines.extend(
+                [
+                    "[X RESULT]",
+                    f"Publication Status: {x_status}",
+                    f"Publication URL: {x_url}",
+                    f"Post Content:\n{x_content}",
+                    "",
+                ]
             )
 
         text_body = "\n".join(
@@ -105,16 +133,7 @@ class ReportingService:
                 f"Publication Date: {published_at}",
                 f"Research Summary: {research_summary}",
                 "",
-                "[LINKEDIN RESULT]",
-                f"Publication Status: {li_status}",
-                f"Publication URL: {li_url}",
-                f"Post Content:\n{li_content}",
-                "",
-                "[X RESULT]",
-                f"Publication Status: {x_status}",
-                f"Publication URL: {x_url}",
-                f"Post Content:\n{x_content}",
-                "",
+                *platform_text_lines,
                 "[IMAGE INFORMATION]",
                 f"Image Status: {img_status}",
                 f"Image Path: {img_path}",
@@ -149,6 +168,21 @@ class ReportingService:
             for l in agent_logs
         )
 
+        li_html_block = (
+            f"""              <h3 style="margin-bottom:6px;font-size:15px;">LinkedIn Result ({esc(str(li_status))})</h3>
+              <p style="margin-top:0;font-size:13px;"><strong>URL:</strong> {esc(str(li_url))}</p>
+              <div style="white-space:pre-wrap;background:#f8fafc;border:1px solid #e2e8f0;padding:14px;border-radius:8px;font-size:14px;line-height:1.55;">{esc(str(li_content))}</div>"""
+            if show_linkedin
+            else ""
+        )
+        x_html_block = (
+            f"""              <h3 style="margin-bottom:6px;font-size:15px;">X Result ({esc(str(x_status))})</h3>
+              <p style="margin-top:0;font-size:13px;"><strong>URL:</strong> {esc(str(x_url))}</p>
+              <div style="white-space:pre-wrap;background:#f8fafc;border:1px solid #e2e8f0;padding:14px;border-radius:8px;font-size:14px;line-height:1.55;">{esc(str(x_content))}</div>"""
+            if show_x
+            else ""
+        )
+
         html_body = f"""<!DOCTYPE html>
 <html lang="en">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1.0"></head>
@@ -170,12 +204,8 @@ class ReportingService:
               <p style="font-size:13px;color:#475569;"><strong>Command:</strong> {esc(str(state.get('command', '')))} &bull; <strong>Duration:</strong> {esc(str(duration))}s<br/>
               <strong>Source:</strong> {esc(str(source_name))} &mdash; <a href="{esc(str(source_url))}" style="color:#2563eb;text-decoration:none;">{esc(str(source_url))}</a></p>
               <p style="font-size:14px;line-height:1.55;color:#334155;"><strong>Research Summary:</strong> {esc(str(research_summary))}</p>
-              <h3 style="margin-bottom:6px;font-size:15px;">LinkedIn Result ({esc(str(li_status))})</h3>
-              <p style="margin-top:0;font-size:13px;"><strong>URL:</strong> {esc(str(li_url))}</p>
-              <div style="white-space:pre-wrap;background:#f8fafc;border:1px solid #e2e8f0;padding:14px;border-radius:8px;font-size:14px;line-height:1.55;">{esc(str(li_content))}</div>
-              <h3 style="margin-bottom:6px;font-size:15px;">X Result ({esc(str(x_status))})</h3>
-              <p style="margin-top:0;font-size:13px;"><strong>URL:</strong> {esc(str(x_url))}</p>
-              <div style="white-space:pre-wrap;background:#f8fafc;border:1px solid #e2e8f0;padding:14px;border-radius:8px;font-size:14px;line-height:1.55;">{esc(str(x_content))}</div>
+{li_html_block}
+{x_html_block}
               <h3 style="margin-bottom:6px;font-size:15px;">Image &amp; Agent Trace</h3>
               <p style="font-size:13px;color:#475569;"><strong>Image:</strong> {esc(str(img_status))} (<code>{esc(str(img_path))}</code>)</p>
               <table cellpadding="0" cellspacing="0" style="border-collapse:collapse;width:100%;font-size:12px;border:1px solid #e2e8f0;">

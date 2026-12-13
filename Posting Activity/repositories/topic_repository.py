@@ -104,6 +104,70 @@ class TopicRepository:
             conn.commit()
         return dict(row)
 
+    def get_processed_topic_keys(self) -> list[dict[str, Any]]:
+        """Return all previously selected or published topics to prevent exact duplicates."""
+        with self.db.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT DISTINCT dt.article_title, dt.source_url, dt.content_fingerprint, dt.discovered_at
+                    FROM public.discovered_topics dt
+                    LEFT JOIN public.workflows w ON w.workflow_id = dt.workflow_id
+                    LEFT JOIN public.publications p ON p.workflow_id = dt.workflow_id
+                    WHERE dt.is_selected = TRUE
+                       OR p.publication_status IN ('PUBLISHED', 'MOCK_PUBLISHED', 'AWAITING_APPROVAL')
+                       OR (w.selected_topic IS NOT NULL AND w.workflow_status NOT IN ('FAILED', 'CANCELLED_TODAY', 'REJECTED'));
+                    """
+                )
+                return [dict(r) for r in cur.fetchall()]
+
+    def get_recent_topics_within_days(self, days: int = 2) -> list[dict[str, Any]]:
+        """Return topics/posts selected or published within the last N days for related-topic cooldown."""
+        with self.db.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT dt.article_title, dt.source_url, dt.content_fingerprint,
+                           COALESCE(p.published_at, w.started_at, dt.discovered_at) AS activity_at
+                    FROM public.discovered_topics dt
+                    LEFT JOIN public.workflows w ON w.workflow_id = dt.workflow_id
+                    LEFT JOIN public.publications p ON p.workflow_id = dt.workflow_id
+                    WHERE (
+                        dt.is_selected = TRUE
+                        OR p.publication_status IN ('PUBLISHED', 'MOCK_PUBLISHED', 'AWAITING_APPROVAL')
+                    )
+                    AND COALESCE(p.published_at, w.started_at, dt.discovered_at) >= NOW() - (%s * INTERVAL '1 day')
+                    ORDER BY activity_at DESC;
+                    """,
+                    (int(days),),
+                )
+                return [dict(r) for r in cur.fetchall()]
+
+    def get_recent_linkedin_templates(self, limit: int = 5) -> list[str]:
+        """Return recent LinkedIn template_style IDs from workflow snapshots or generated content."""
+        with self.db.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT COALESCE(
+                        w.state_snapshot->'linkedin_content'->>'template_style',
+                        gc.image_metadata->>'template_style'
+                    ) AS template_style
+                    FROM public.workflows w
+                    LEFT JOIN public.generated_content gc
+                      ON gc.workflow_id = w.workflow_id AND gc.platform = 'linkedin'
+                    WHERE w.workflow_status NOT IN ('FAILED', 'CANCELLED_TODAY', 'REJECTED')
+                      AND COALESCE(
+                        w.state_snapshot->'linkedin_content'->>'template_style',
+                        gc.image_metadata->>'template_style'
+                      ) IS NOT NULL
+                    ORDER BY w.started_at DESC
+                    LIMIT %s;
+                    """,
+                    (int(limit),),
+                )
+                return [str(r["template_style"]) for r in cur.fetchall() if r.get("template_style")]
+
     def save_fact_check(
         self,
         workflow_id: str,
@@ -134,3 +198,67 @@ class TopicRepository:
                 row = cur.fetchone()
             conn.commit()
         return dict(row)
+
+    def get_processed_topic_keys(self) -> list[dict[str, Any]]:
+        """Return all previously selected or published topics to prevent exact duplicates."""
+        with self.db.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT DISTINCT dt.article_title, dt.source_url, dt.content_fingerprint, dt.discovered_at
+                    FROM public.discovered_topics dt
+                    LEFT JOIN public.workflows w ON w.workflow_id = dt.workflow_id
+                    LEFT JOIN public.publications p ON p.workflow_id = dt.workflow_id
+                    WHERE dt.is_selected = TRUE
+                       OR p.publication_status IN ('PUBLISHED', 'MOCK_PUBLISHED', 'AWAITING_APPROVAL')
+                       OR (w.selected_topic IS NOT NULL AND w.workflow_status NOT IN ('FAILED', 'CANCELLED_TODAY', 'REJECTED'));
+                    """
+                )
+                return [dict(r) for r in cur.fetchall()]
+
+    def get_recent_topics_within_days(self, days: int = 2) -> list[dict[str, Any]]:
+        """Return topics/posts selected or published within the last N days for related-topic cooldown."""
+        with self.db.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT dt.article_title, dt.source_url, dt.content_fingerprint,
+                           COALESCE(p.published_at, w.started_at, dt.discovered_at) AS activity_at
+                    FROM public.discovered_topics dt
+                    LEFT JOIN public.workflows w ON w.workflow_id = dt.workflow_id
+                    LEFT JOIN public.publications p ON p.workflow_id = dt.workflow_id
+                    WHERE (
+                        dt.is_selected = TRUE
+                        OR p.publication_status IN ('PUBLISHED', 'MOCK_PUBLISHED', 'AWAITING_APPROVAL')
+                    )
+                    AND COALESCE(p.published_at, w.started_at, dt.discovered_at) >= NOW() - (%s * INTERVAL '1 day')
+                    ORDER BY activity_at DESC;
+                    """,
+                    (int(days),),
+                )
+                return [dict(r) for r in cur.fetchall()]
+
+    def get_recent_linkedin_templates(self, limit: int = 5) -> list[str]:
+        """Return recent LinkedIn template_style IDs from workflow snapshots or generated content."""
+        with self.db.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT COALESCE(
+                        w.state_snapshot->'linkedin_content'->>'template_style',
+                        gc.image_metadata->>'template_style'
+                    ) AS template_style
+                    FROM public.workflows w
+                    LEFT JOIN public.generated_content gc
+                      ON gc.workflow_id = w.workflow_id AND gc.platform = 'linkedin'
+                    WHERE w.workflow_status NOT IN ('FAILED', 'CANCELLED_TODAY', 'REJECTED')
+                      AND COALESCE(
+                        w.state_snapshot->'linkedin_content'->>'template_style',
+                        gc.image_metadata->>'template_style'
+                      ) IS NOT NULL
+                    ORDER BY w.started_at DESC
+                    LIMIT %s;
+                    """,
+                    (int(limit),),
+                )
+                return [str(r["template_style"]) for r in cur.fetchall() if r.get("template_style")]

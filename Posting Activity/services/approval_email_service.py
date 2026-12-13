@@ -76,10 +76,41 @@ class ApprovalEmailService:
         links = build_approval_links(wf_id)
         today_label = datetime.now(timezone.utc).strftime("%b %d")
         short_title = title[:68].rstrip() + ("..." if len(title) > 68 else "")
-        subject = f"LinkedIn Draft Ready ({today_label}): {short_title}"
+        platforms = state.get("selected_platforms") or ["linkedin"]
+        show_li = ("linkedin" in platforms) and li_post != "N/A"
+        show_x = ("x" in platforms) and x_post != "N/A"
+
+        if show_li and show_x:
+            subject = f"LinkedIn & X Drafts Ready ({today_label}): {short_title}"
+        elif show_x and not show_li:
+            subject = f"X Draft Ready ({today_label}): {short_title}"
+        else:
+            subject = f"LinkedIn Draft Ready ({today_label}): {short_title}"
 
         template_style = (state.get("linkedin_content") or {}).get("template_style") or "editorial"
         li_line_count = len([ln for ln in li_post.splitlines() if ln.strip()])
+
+        draft_text_lines: list[str] = []
+        if show_li or not show_x:
+            draft_text_lines.extend(
+                [
+                    "LinkedIn Post Draft:",
+                    "-" * 40,
+                    li_post,
+                    "-" * 40,
+                    "",
+                ]
+            )
+        if show_x:
+            draft_text_lines.extend(
+                [
+                    "X (Twitter) Draft:",
+                    "-" * 40,
+                    x_post,
+                    "-" * 40,
+                    "",
+                ]
+            )
 
         text_body = "\n".join(
             [
@@ -92,11 +123,7 @@ class ApprovalEmailService:
                 "Research Summary:",
                 research_summary or "Verified summary attached in draft.",
                 "",
-                "LinkedIn Post Draft:",
-                "-" * 40,
-                li_post,
-                "-" * 40,
-                "",
+                *draft_text_lines,
                 "Choose an action (links valid for 24 hours):",
                 f"- POST now: {links['post']}",
                 f"- REJECT (try another queued topic): {links['reject_retry']}",
@@ -108,15 +135,24 @@ class ApprovalEmailService:
 
         esc = html.escape
         preheader = esc(f"Review today's AI draft on {short_title} and choose POST, REJECT, or TODAY NO POST.")
+        li_section_html = ""
+        if show_li or not show_x:
+            li_section_html = f"""
+          <tr>
+            <td style="padding:18px 24px 0 24px;">
+              <div style="font-size:12px;font-weight:700;letter-spacing:0.04em;text-transform:uppercase;color:#64748b;margin-bottom:8px;">LinkedIn Post Draft</div>
+              <div style="background-color:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:16px;font-size:14px;line-height:1.6;color:#0f172a;white-space:pre-wrap;">{esc(li_post)}</div>
+            </td>
+          </tr>"""
         x_section_html = ""
-        if "x" in (state.get("selected_platforms") or []) and x_post and x_post != "N/A":
+        if show_x:
             x_section_html = f"""
-              <tr>
-                <td style="padding:18px 24px 0 24px;">
-                  <div style="font-size:12px;font-weight:700;letter-spacing:0.04em;text-transform:uppercase;color:#64748b;margin-bottom:8px;">X Draft</div>
-                  <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:14px;font-size:14px;line-height:1.55;color:#1e293b;white-space:pre-wrap;">{esc(x_post)}</div>
-                </td>
-              </tr>"""
+          <tr>
+            <td style="padding:18px 24px 0 24px;">
+              <div style="font-size:12px;font-weight:700;letter-spacing:0.04em;text-transform:uppercase;color:#64748b;margin-bottom:8px;">X Draft</div>
+              <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:14px;font-size:14px;line-height:1.55;color:#1e293b;white-space:pre-wrap;">{esc(x_post)}</div>
+            </td>
+          </tr>"""
 
         html_body = f"""<!DOCTYPE html>
 <html lang="en">
@@ -164,13 +200,7 @@ class ApprovalEmailService:
               <div style="font-size:12px;font-weight:700;letter-spacing:0.04em;text-transform:uppercase;color:#64748b;margin-bottom:6px;">Research Brief</div>
               <div style="font-size:14px;line-height:1.55;color:#334155;">{esc(research_summary)}</div>
             </td>
-          </tr>
-          <tr>
-            <td style="padding:18px 24px 0 24px;">
-              <div style="font-size:12px;font-weight:700;letter-spacing:0.04em;text-transform:uppercase;color:#64748b;margin-bottom:8px;">LinkedIn Post Draft</div>
-              <div style="background-color:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:16px;font-size:14px;line-height:1.6;color:#0f172a;white-space:pre-wrap;">{esc(li_post)}</div>
-            </td>
-          </tr>{x_section_html}
+          </tr>{li_section_html}{x_section_html}
           <tr>
             <td style="padding:20px 24px 24px 24px;font-size:12px;line-height:1.5;color:#64748b;border-top:1px solid #f1f5f9;">
               Workflow ID: <code>{esc(wf_id)}</code> &bull; Attached visual: <code>{esc(str(image_path or 'None'))}</code><br>
