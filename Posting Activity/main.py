@@ -43,6 +43,9 @@ def configure_logging() -> None:
         fh = RotatingFileHandler(log_file, maxBytes=2_000_000, backupCount=5, encoding="utf-8")
         fh.setFormatter(formatter)
         root.addHandler(fh)
+        sh = logging.StreamHandler(sys.stdout)
+        sh.setFormatter(formatter)
+        root.addHandler(sh)
 
 
 def startup_checks(test_mode: bool = False) -> bool:

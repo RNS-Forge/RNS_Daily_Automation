@@ -113,6 +113,40 @@ class ReportingService:
                 ]
             )
 
+        # Monitoring telemetry (TagUIMonitorAgent + MasterMonitoringAgent -> BrainManagerAgent)
+        tagui_rep = state.get("tagui_monitor_report") or {}
+        master_rep = state.get("master_monitor_report") or {}
+        mgr_summary = state.get("manager_diagnostic_summary") or {}
+        tagui_steps = tagui_rep.get("steps") or {}
+        findings = mgr_summary.get("findings") or master_rep.get("findings") or []
+
+        tagui_text_lines: list[str] = []
+        if tagui_rep:
+            tagui_text_lines.extend(
+                [
+                    "",
+                    "[TAGUI X STEP MONITOR]",
+                    f"Overall TagUI OK: {tagui_rep.get('overall_ok')} | Failed Step: {tagui_rep.get('failed_step', 'NONE')} | Display: {tagui_rep.get('display', 'N/A')}",
+                    f"Steps: script_runs={tagui_steps.get('script_runs')}, page_opened={tagui_steps.get('page_opened')}, textbox_clicked={tagui_steps.get('textbox_clicked')}, text_pasted={tagui_steps.get('text_pasted')}, image_uploaded={tagui_steps.get('image_uploaded')}, post_clicked={tagui_steps.get('post_clicked')}, post_confirmed={tagui_steps.get('post_confirmed')}",
+                    f"Cause: {tagui_rep.get('cause', '')}",
+                    f"How to Fix: {tagui_rep.get('how_to_fix', '')}",
+                ]
+            )
+
+        master_text_lines: list[str] = ["", "[MASTER MONITORING & MANAGER BRIEFING]"]
+        if mgr_summary:
+            master_text_lines.append(
+                f"Health: {mgr_summary.get('health_status', 'HEALTHY')} | Runtime: {mgr_summary.get('runtime_environment', 'unknown')} | Reported By: {mgr_summary.get('reported_by', 'MasterMonitoringAgent')} -> {mgr_summary.get('reviewed_by', 'BrainManagerAgent')}"
+            )
+            master_text_lines.append(f"Manager Briefing: {mgr_summary.get('headline', '')}")
+        if findings:
+            for item in findings:
+                master_text_lines.append(
+                    f"- [{item.get('severity')}] {item.get('component')}: {item.get('issue')} | Cause: {item.get('root_cause')} | Fix: {item.get('how_to_fix')}"
+                )
+        else:
+            master_text_lines.append("- No operational struggles or issues detected.")
+
         text_body = "\n".join(
             [
                 f"=== {subject} ===",
@@ -140,6 +174,8 @@ class ReportingService:
                 "",
                 "[AGENT EXECUTION REPORT]",
                 *(agent_lines or ["- No agent logs recorded."]),
+                *tagui_text_lines,
+                *master_text_lines,
                 "",
                 "[RECOVERY INFORMATION]",
                 f"Total Retries: {retry_count}",
@@ -183,6 +219,55 @@ class ReportingService:
             else ""
         )
 
+        tagui_html_block = ""
+        if tagui_rep:
+            step_labels = [
+                ("1. Script Runs", tagui_steps.get("script_runs", "N/A")),
+                ("2. X Page Opened", tagui_steps.get("page_opened", "N/A")),
+                ("3. Textbox Clicked", tagui_steps.get("textbox_clicked", "N/A")),
+                ("4. Text Pasted", tagui_steps.get("text_pasted", "N/A")),
+                ("5. Image Uploaded", tagui_steps.get("image_uploaded", "N/A")),
+                ("6. Post Button Clicked", tagui_steps.get("post_clicked", "N/A")),
+                ("7. Post Confirmed", tagui_steps.get("post_confirmed", "N/A")),
+            ]
+            step_rows = "".join(
+                f"<tr><td style=\"padding:6px 8px;border-bottom:1px solid #e2e8f0;\">{esc(lbl)}</td>"
+                f"<td style=\"padding:6px 8px;border-bottom:1px solid #e2e8f0;font-weight:700;color:{'#166534' if st_val == 'PASS' else ('#991b1b' if st_val == 'FAIL' else '#475569')};\">{esc(str(st_val))}</td></tr>"
+                for lbl, st_val in step_labels
+            )
+            tagui_err_detail = (
+                f"<p style=\"font-size:13px;color:#991b1b;background:#fef2f2;border:1px solid #fecaca;padding:10px;border-radius:6px;\">"
+                f"<strong>Failed Step:</strong> {esc(str(tagui_rep.get('failed_step')))}<br/>"
+                f"<strong>Cause:</strong> {esc(str(tagui_rep.get('cause', '')))}<br/>"
+                f"<strong>How to Fix:</strong> {esc(str(tagui_rep.get('how_to_fix', '')))}</p>"
+                if not tagui_rep.get("overall_ok")
+                else "<p style=\"font-size:13px;color:#166534;\"><strong>TagUI Result:</strong> All X steps passed.</p>"
+            )
+            tagui_html_block = f"""
+              <h3 style="margin-top:18px;margin-bottom:6px;font-size:15px;">TagUI X Publishing Step Monitor</h3>
+              {tagui_err_detail}
+              <table cellpadding="0" cellspacing="0" style="border-collapse:collapse;width:100%;font-size:12px;border:1px solid #e2e8f0;">
+                <tr style="background:#f8fafc;text-align:left;"><th style="padding:8px;border-bottom:1px solid #e2e8f0;">Step</th><th style="padding:8px;border-bottom:1px solid #e2e8f0;">Status</th></tr>
+                {step_rows}
+              </table>"""
+
+        health_val = str(mgr_summary.get("health_status") or master_rep.get("health_status") or "HEALTHY")
+        finding_rows = "".join(
+            f"<tr><td style=\"padding:6px 8px;border-bottom:1px solid #e2e8f0;font-weight:700;color:{'#991b1b' if f.get('severity') == 'CRITICAL' else ('#92400e' if f.get('severity') == 'WARNING' else '#075985')};\">{esc(str(f.get('severity')))}</td>"
+            f"<td style=\"padding:6px 8px;border-bottom:1px solid #e2e8f0;\">{esc(str(f.get('component')))}</td>"
+            f"<td style=\"padding:6px 8px;border-bottom:1px solid #e2e8f0;\">{esc(str(f.get('issue')))}</td>"
+            f"<td style=\"padding:6px 8px;border-bottom:1px solid #e2e8f0;\">{esc(str(f.get('root_cause')))}</td>"
+            f"<td style=\"padding:6px 8px;border-bottom:1px solid #e2e8f0;\">{esc(str(f.get('how_to_fix')))}</td></tr>"
+            for f in findings
+        )
+        master_html_block = f"""
+              <h3 style="margin-top:18px;margin-bottom:6px;font-size:15px;">Master Monitoring Agent &amp; Manager Briefing ({esc(health_val)})</h3>
+              <p style="font-size:13px;color:#334155;margin-top:0;"><strong>Manager Summary:</strong> {esc(str(mgr_summary.get('headline') or 'No monitoring issues detected.'))} <em>(Runtime: {esc(str(mgr_summary.get('runtime_environment') or master_rep.get('runtime_environment') or 'standard'))})</em></p>
+              <table cellpadding="0" cellspacing="0" style="border-collapse:collapse;width:100%;font-size:12px;border:1px solid #e2e8f0;">
+                <tr style="background:#f8fafc;text-align:left;"><th style="padding:8px;border-bottom:1px solid #e2e8f0;">Severity</th><th style="padding:8px;border-bottom:1px solid #e2e8f0;">Component</th><th style="padding:8px;border-bottom:1px solid #e2e8f0;">Issue</th><th style="padding:8px;border-bottom:1px solid #e2e8f0;">Cause</th><th style="padding:8px;border-bottom:1px solid #e2e8f0;">How to Fix</th></tr>
+                {finding_rows or '<tr><td colspan="5" style="padding:8px;color:#166534;">No operational struggles detected across workflow stages.</td></tr>'}
+              </table>"""
+
         html_body = f"""<!DOCTYPE html>
 <html lang="en">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1.0"></head>
@@ -212,6 +297,8 @@ class ReportingService:
                 <tr style="background:#f8fafc;text-align:left;"><th style="padding:8px;border-bottom:1px solid #e2e8f0;">Agent</th><th style="padding:8px;border-bottom:1px solid #e2e8f0;">Status</th><th style="padding:8px;border-bottom:1px solid #e2e8f0;">Duration</th><th style="padding:8px;border-bottom:1px solid #e2e8f0;">Retries</th><th style="padding:8px;border-bottom:1px solid #e2e8f0;">Error</th></tr>
                 {agent_rows_html or '<tr><td colspan="5" style="padding:8px;">No logs recorded</td></tr>'}
               </table>
+{tagui_html_block}
+{master_html_block}
               <p style="font-size:12px;color:#64748b;margin-top:16px;"><strong>Retries:</strong> {int(retry_count)} | <strong>Fallbacks:</strong> {esc(str(fallbacks))} | <strong>Errors:</strong> {esc(str(errors))}</p>
             </td>
           </tr>

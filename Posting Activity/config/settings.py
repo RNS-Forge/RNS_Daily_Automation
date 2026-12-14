@@ -51,6 +51,7 @@ class Settings(BaseSettings):
     GOOGLE_API_KEY: str = ""
     GEMINI_API_KEY: str = ""
     GEMINI_MODEL: str = "gemini-3.5-flash-lite"
+    VISION_MODEL: str = "gemini-2.5-flash"
     GEMINI_TEMPERATURE: float = 0.25
     GEMINI_TIMEOUT_SECONDS: int = 90
     GROQ_API_KEY: str = ""
@@ -100,6 +101,7 @@ class Settings(BaseSettings):
     # Workflow Policies
     REQUIRE_HUMAN_APPROVAL: bool = True
     RELATED_TOPIC_COOLDOWN_DAYS: int = 2
+    DUPLICATE_SIMILARITY_THRESHOLD: float = 0.99
     MAX_REVISION_LOOPS: int = 1
     MAX_FACT_CHECK_LOOPS: int = 1
     MINIMAL_API_CALLS: bool = True
@@ -115,11 +117,11 @@ class Settings(BaseSettings):
     DAILY_TIMEZONE: str = "Asia/Kolkata"
     DAILY_COMMAND: str = "linkedin"
     DAILY_RANDOM_WINDOW_ENABLED: bool = True
-    DAILY_WINDOW_START: str = "07:00"
-    DAILY_WINDOW_END: str = "19:00"
+    DAILY_WINDOW_START: str = "08:00"
+    DAILY_WINDOW_END: str = "11:00"
     DAILY_PEAK_START: str = "08:00"
     DAILY_PEAK_END: str = "11:00"
-    DAILY_PEAK_WEIGHT: float = 0.75
+    DAILY_PEAK_WEIGHT: float = 1.0
 
     # LinkedIn Official API
     LINKEDIN_CLIENT_ID: str = ""
@@ -135,12 +137,15 @@ class Settings(BaseSettings):
     X_ACCESS_TOKEN: str = ""
     X_ACCESS_TOKEN_SECRET: str = ""
     X_BEARER_TOKEN: str = ""
+    X_USE_PLAYWRIGHT: bool = True
+    X_CHROME_PROFILE_DIR: str = ""
     X_USE_TAGUI: bool = False
     TAGUI_CMD: str = "tagui"
     TAGUI_WAIT_LOAD_SECONDS: int = 10
     TAGUI_WAIT_UPLOAD_SECONDS: int = 20
     TAGUI_TIMEOUT_SECONDS: int = 300
-    TAGUI_DISPLAY: str = ""
+    TAGUI_DISPLAY: str = ":10.0"
+    X_POST_WAIT_BEFORE_REPORT_SECONDS: int = 120
 
     @property
     def active_gemini_key(self) -> str:

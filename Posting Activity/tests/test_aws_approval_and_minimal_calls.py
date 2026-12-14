@@ -515,6 +515,40 @@ def test_random_daily_scheduler_window_and_peak_distribution(monkeypatch):
     reset_settings_cache()
 
 
+def test_strict_morning_8_to_11_daily_scheduler_window(monkeypatch):
+    import random
+    from datetime import date, datetime
+
+    monkeypatch.setenv("DAILY_SCHEDULE_ENABLED", "true")
+    monkeypatch.setenv("DAILY_RANDOM_WINDOW_ENABLED", "true")
+    monkeypatch.setenv("DAILY_WINDOW_START", "08:00")
+    monkeypatch.setenv("DAILY_WINDOW_END", "11:00")
+    monkeypatch.setenv("DAILY_PEAK_START", "08:00")
+    monkeypatch.setenv("DAILY_PEAK_END", "11:00")
+    monkeypatch.setenv("DAILY_PEAK_WEIGHT", "1.0")
+    monkeypatch.setenv("DAILY_TIMEZONE", "Asia/Kolkata")
+    s = reset_settings_cache()
+
+    rng = random.Random(123)
+    for _ in range(200):
+        dt = approval_server.pick_daily_run_time(date(2026, 12, 14), settings=s, rng=rng)
+        assert str(dt.tzinfo) == "Asia/Kolkata"
+        assert 8 <= dt.hour < 11
+
+    fake_db = MagicMock()
+    fake_db.health_check.return_value = {"ok": True}
+    with patch.object(approval_server, "get_db_service", return_value=fake_db), TestClient(approval_server.app) as client:
+        res = client.get("/health")
+        assert res.status_code == 200
+        body = res.json()
+        assert body["daily_schedule_mode"] == "random_window"
+        assert body["daily_run_time"] == "random 08:00-11:00 (Asia/Kolkata)"
+        next_dt = datetime.fromisoformat(body["next_run"])
+        assert 8 <= next_dt.hour < 11
+
+    reset_settings_cache()
+
+
 def test_db_manager_cooldown_brain_and_zero_wasted_api_calls(tmp_path, monkeypatch):
     from agents.db_manager_agent import DBManagerAgent
     from agents.fact_checker_agent import FactCheckingAgent
@@ -548,7 +582,7 @@ def test_db_manager_cooldown_brain_and_zero_wasted_api_calls(tmp_path, monkeypat
             "topic_score": 99.0,
         },
         {
-            "id": "c-related-2d",
+            "id": "c-related-not-100pct",
             "article_title": "OpenAI partners with Mazda on Astra automotive engineering",
             "source_url": "https://techcrunch.com/mazda-openai-astra-story",
             "content_fingerprint": "fp-new-y",
@@ -564,8 +598,9 @@ def test_db_manager_cooldown_brain_and_zero_wasted_api_calls(tmp_path, monkeypat
     ]
     chosen, notes = brain.choose_topic(candidates)
     assert chosen is not None
-    assert chosen["id"] == "c-fresh"
-    assert notes == ["db_guard_skipped:2"]
+    # c-dup-url is 100% same URL so skipped; c-related-not-100pct is <100% same so ALLOWED
+    assert chosen["id"] == "c-related-not-100pct"
+    assert notes == ["db_guard_skipped:1"]
 
     tmpl = brain.pick_fresh_linkedin_template("wf-fresh-1", LINKEDIN_TEMPLATES)
     assert tmpl["id"] not in ("two_para_link", "one_para_question_link")
@@ -608,5 +643,468 @@ def test_db_manager_cooldown_brain_and_zero_wasted_api_calls(tmp_path, monkeypat
         assert img_out["image_path"] is None
         mock_gen_img.assert_not_called()
         mock_img_gem.assert_not_called()
+
+    reset_settings_cache()
+
+
+def test_image_search_extractors_vision_model_fallback_and_x_wait(tmp_path, monkeypatch):
+    import os
+    from PIL import Image
+    from agents.image_search_pipeline import GoogleImageFinderAgent, ImageMatchEvaluation, ImageMatcher
+    from graph import nodes
+    from publishers.x_tagui_publisher import XTagUIPublisher
+
+    finder = GoogleImageFinderAgent()
+    g_html = """
+    <html><body>
+      <a href="/imgres?imgurl=https://cdn.techcrunch.com/claude-safety-banner&amp;tbnid=abc">img</a>
+      <script>["https://anthropic.com/images/survey-chart", 1200, 675]</script>
+      <script>["https://www.shutterstock.com/watermarked.jpg", 1200, 800]</script>
+    </body></html>
+    """
+    extracted = finder._extract_google_image_urls(g_html)
+    assert "https://cdn.techcrunch.com/claude-safety-banner" in extracted
+    assert "https://anthropic.com/images/survey-chart" in extracted
+    assert all("shutterstock" not in u for u in extracted)
+
+    # Create sample checked candidate image
+    cand_img = tmp_path / "cand.png"
+    Image.new("RGB", (640, 360), color=(20, 40, 80)).save(cand_img)
+
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+    monkeypatch.setenv("VISION_MODEL", "gemini-2.5-flash")
+    reset_settings_cache()
+
+    matcher = ImageMatcher()
+    calls = []
+
+    class _FakeGemini:
+        def __init__(self, model_name=None):
+            self.model_name = model_name
+
+        def build_chat_model(self):
+            model = self.model_name
+            calls.append(model)
+
+            class _FakeLLM:
+                def with_structured_output(self, schema):
+                    class _Runner:
+                        def invoke(self, msgs):
+                            if model == "gemini-2.5-flash":
+                                raise RuntimeError("transient test error on first model")
+                            return ImageMatchEvaluation(
+                                best_index=0,
+                                is_suitable=True,
+                                relevance_score=88,
+                                reason="Matches topic cleanly",
+                            )
+
+                    return _Runner()
+
+            return _FakeLLM()
+
+    with patch("agents.image_search_pipeline.GeminiService", _FakeGemini):
+        best = matcher.select_best_match(
+            checked_candidates=[{"temp_path": cand_img, "origin": "google_images_chrome", "alt": "AI Safety"}],
+            headline="Claude users safety survey",
+            summary="Survey on AI safety",
+            ideal_visual="Anthropic AI safety chart",
+            test_mode=False,
+        )
+    assert best is not None
+    assert best["match_score"] == 88
+    assert calls[:2] == ["gemini-2.5-flash", "gemini-2.5-flash-lite"]
+
+    # Verify X settle wait runs only when X TagUI approval ran (skipped in test_mode)
+    monkeypatch.setenv("X_USE_TAGUI", "true")
+    monkeypatch.setenv("X_POST_WAIT_BEFORE_REPORT_SECONDS", "120")
+    reset_settings_cache()
+
+    fake_log_repo = MagicMock()
+    fake_log_repo.get_logs_for_workflow.return_value = []
+    fake_rep = MagicMock()
+    fake_rep.build_report.return_value = {"subject": "ok", "text_body": "ok", "html_body": "ok"}
+
+    with (
+        patch.object(nodes, "AgentLogRepository", return_value=fake_log_repo),
+        patch.object(nodes, "ReportingService", return_value=fake_rep),
+        patch.object(nodes.time, "sleep") as mock_sleep,
+    ):
+        nodes._publish_started_at["wf-wait-1"] = nodes.time.perf_counter()
+        nodes.generate_email_report_node(
+            {
+                "workflow_id": "wf-wait-1",
+                "test_mode": False,
+                "selected_platforms": ["linkedin", "x"],
+                "approval_status": "APPROVE_BOTH",
+            }
+        )
+        assert mock_sleep.call_count == 1
+        assert 115.0 <= mock_sleep.call_args[0][0] <= 120.0
+
+        mock_sleep.reset_mock()
+        nodes.generate_email_report_node(
+            {
+                "workflow_id": "wf-wait-2",
+                "test_mode": True,
+                "selected_platforms": ["linkedin", "x"],
+                "approval_status": "APPROVE_BOTH",
+            }
+        )
+        mock_sleep.assert_not_called()
+
+    # TagUI publisher preserves Linux DISPLAY=:10.0 when running on Linux
+    monkeypatch.setenv("TAGUI_DISPLAY", ":10.0")
+    reset_settings_cache()
+    pub = XTagUIPublisher()
+    assert pub.settings.TAGUI_DISPLAY == ":10.0"
+    assert os.name in ("nt", "posix")
+
+    reset_settings_cache()
+
+
+def test_tagui_monitor_and_master_monitor_to_manager_email_report(tmp_path, monkeypatch):
+    from agents.image_agent import ImageCreationAgent
+    from agents.master_monitor_agent import MasterMonitoringAgent
+    from agents.orchestrator import BrainManagerAgent
+    from agents.tagui_monitor_agent import TagUIMonitorAgent
+    from graph import nodes
+    from publishers.x_tagui_publisher import build_x_tag_script
+
+    # 1. Google search must NEVER generate a fallback image even if flags are toggled
+    monkeypatch.setenv("IMAGE_PROVIDER", "google_search")
+    monkeypatch.setenv("ALLOW_GENERATED_IMAGES", "true")
+    monkeypatch.setenv("IMAGE_FALLBACK_PROVIDER", "editorial_pillow")
+    monkeypatch.setenv("ALLOW_TEXT_ONLY_IF_IMAGE_FAILS", "true")
+    reset_settings_cache()
+
+    with (
+        patch("agents.image_agent.ImageSearchManager.run", side_effect=RuntimeError("r1_cands=0")),
+        patch("agents.image_agent.create_image_asset") as mock_gen,
+    ):
+        res_no_gen = ImageCreationAgent(content_repo=MagicMock(), storage_service=MagicMock()).run(
+            workflow_id="wf-strict-google",
+            selected_topic={"article_title": "AI Safety", "source_url": "https://example.com"},
+            research_notes={"research_summary": "Summary"},
+            test_mode=False,
+        )
+        assert res_no_gen["image_status"] == "SKIPPED_NO_MATCH"
+        mock_gen.assert_not_called()
+
+    # 2. TagUI script emits step markers and TagUIMonitorAgent audits success + failure steps
+    img_file = tmp_path / "post.png"
+    img_file.write_bytes(b"png")
+    script_txt = build_x_tag_script("Hello X", image_path=str(img_file))
+    for marker in (
+        "[TAGUI_STEP:SCRIPT_STARTED]",
+        "PAGE_OPENED",
+        "TEXTBOX_CLICKED",
+        "TEXT_PASTED",
+        "IMAGE_ATTACHED",
+        "[TAGUI_STEP:POST_CLICKED]",
+        "POST_CONFIRMED",
+    ):
+        assert marker in script_txt
+
+    tm = TagUIMonitorAgent()
+    ok_rep = tm.inspect(
+        "wf-tm-ok",
+        {
+            "ok": True,
+            "tagui_missing": False,
+            "has_image": True,
+            "returncode": 0,
+            "display": ":10.0",
+            "script_path": str(tmp_path / "ok.tag"),
+            "raw_output": "\n".join(
+                [
+                    "[TAGUI_STEP:SCRIPT_STARTED]",
+                    "[TAGUI_STEP:PAGE_OPENED]",
+                    "[TAGUI_STEP:TEXTBOX_CLICKED]",
+                    "[TAGUI_STEP:TEXT_PASTED]",
+                    "[TAGUI_STEP:IMAGE_ATTACHED]",
+                    "[TAGUI_STEP:POST_CLICKED]",
+                    "[TAGUI_STEP:POST_CONFIRMED]",
+                    "Post published successfully",
+                ]
+            ),
+        },
+    )
+    assert ok_rep["overall_ok"] is True
+    assert ok_rep["failed_step"] == "NONE"
+    assert all(v == "PASS" for v in ok_rep["steps"].values())
+
+    fail_rep = tm.inspect(
+        "wf-tm-fail",
+        {
+            "ok": False,
+            "tagui_missing": False,
+            "has_image": True,
+            "returncode": 1,
+            "display": ":10.0",
+            "script_path": str(tmp_path / "fail.tag"),
+            "raw_output": "[TAGUI_STEP:SCRIPT_STARTED]\n[TAGUI_STEP:PAGE_OPENED]\n[TAGUI_STEP:TEXTBOX_CLICKED]\n[TAGUI_STEP:TEXT_PASTED]\n[TAGUI_STEP:IMAGE_NOT_ATTACHED]",
+            "error": "IMAGE_NOT_ATTACHED",
+        },
+    )
+    assert fail_rep["overall_ok"] is False
+    assert fail_rep["failed_step"] == "image_uploaded"
+    assert fail_rep["steps"]["text_pasted"] == "PASS"
+    assert fail_rep["steps"]["image_uploaded"] == "FAIL"
+    assert fail_rep["steps"]["post_clicked"] == "NOT_RUN"
+
+    # 3. MasterMonitoringAgent -> BrainManagerAgent -> ReportingService email report
+    state = {
+        "workflow_id": "wf-mon-1",
+        "command": "start",
+        "selected_platforms": ["linkedin", "x"],
+        "selected_topic": {
+            "article_title": "Claude Users Survey",
+            "source_name": "TechCrunch",
+            "source_url": "https://techcrunch.com/claude",
+        },
+        "research_notes": {"research_summary": "Summary"},
+        "linkedin_content": {"post_content": "LinkedIn body"},
+        "x_content": {"post_content": "X body"},
+        "linkedin_publication_status": "PUBLISHED",
+        "x_publication_status": "FAILED",
+        "image_status": "SKIPPED_NO_MATCH",
+        "image_metadata": {"error": "r1_cands=0"},
+        "tagui_monitor_report": fail_rep,
+        "fallback_history": ["google_search_failed:r1_cands=0"],
+        "agent_errors": [],
+        "test_mode": True,
+    }
+    master_rep = MasterMonitoringAgent().audit(state, agent_logs=[])
+    assert master_rep["health_status"] == "ACTION_REQUIRED"
+    assert any("image_uploaded" in f["component"] for f in master_rep["findings"])
+    assert any("ImageCreationAgent" in f["component"] for f in master_rep["findings"])
+
+    mgr_summary = BrainManagerAgent().review_monitoring_report(state, master_rep)
+    assert mgr_summary["reported_by"] == "MasterMonitoringAgent"
+    assert mgr_summary["reviewed_by"] == "BrainManagerAgent"
+    assert mgr_summary["action_items"]
+
+    monkeypatch.setenv("X_POST_WAIT_BEFORE_REPORT_SECONDS", "0")
+    reset_settings_cache()
+    fake_log_repo = MagicMock()
+    fake_log_repo.get_logs_for_workflow.return_value = []
+    with patch.object(nodes, "AgentLogRepository", return_value=fake_log_repo):
+        out = nodes.generate_email_report_node(state)
+    rep = out["email_report_details"]
+    assert "[TAGUI X STEP MONITOR]" in rep["text_body"]
+    assert "[MASTER MONITORING & MANAGER BRIEFING]" in rep["text_body"]
+    assert "TagUI X Publishing Step Monitor" in rep["html_body"]
+    assert "Master Monitoring Agent" in rep["html_body"]
+    assert "image_uploaded" in rep["html_body"]
+
+    reset_settings_cache()
+
+
+def test_custom_ai_sources_and_exact_100pct_duplicate_only(monkeypatch):
+    from agents.db_manager_agent import DBManagerAgent, topics_are_related
+    from config.sources import load_sources
+    from publishers.linkedin_publisher import LinkedInPublisher
+
+    monkeypatch.setenv("DUPLICATE_SIMILARITY_THRESHOLD", "0.99")
+    reset_settings_cache()
+
+    urls = [s.url for s in load_sources()]
+    assert urls == [
+        "https://techcrunch.com/category/artificial-intelligence/",
+        "https://the-decoder.com/",
+        "https://venturebeat.com/category/ai",
+        "https://www.technologyreview.com/",
+    ]
+
+    prev_post = "Anthropic safety survey reveals Claude users prioritize alignment research."
+    near_dup = "Anthropic safety survey shows Claude users prioritize alignment and safety."
+    exact_dup = "Anthropic safety survey reveals Claude users prioritize alignment research!"
+
+    rel_near, sim_near = topics_are_related(prev_post, near_dup)
+    rel_exact, sim_exact = topics_are_related(prev_post, exact_dup)
+    assert rel_near is False and sim_near < 0.99
+    assert rel_exact is True and sim_exact >= 0.99
+
+    db_mgr = DBManagerAgent(topic_repo=MagicMock())
+    blocked_exact, _, _ = db_mgr.check_post_duplicate(exact_dup, [prev_post])
+    allowed_near, _, _ = db_mgr.check_post_duplicate(near_dup, [prev_post])
+    assert blocked_exact is True
+    assert allowed_near is False
+
+    fake_pub_repo = MagicMock()
+    fake_pub_repo.get_publication.return_value = None
+    fake_pub_repo.has_published_fingerprint.return_value = False
+    fake_pub_repo.get_recent_published_texts.return_value = [prev_post]
+
+    pub = LinkedInPublisher(pub_repo=fake_pub_repo)
+    res_block = pub.publish("wf-dup-100", None, exact_dup, test_mode=False)
+    assert res_block["publication_status"] == "DUPLICATE_BLOCKED"
+
+    # Anything <100% same clears the duplicate gate cleanly
+    monkeypatch.setenv("LINKEDIN_ACCESS_TOKEN", "")
+    monkeypatch.setenv("LINKEDIN_PERSON_URN", "")
+    reset_settings_cache()
+    pub2 = LinkedInPublisher(pub_repo=fake_pub_repo)
+    res_allow = pub2.publish("wf-dup-near", None, near_dup, test_mode=False)
+    assert res_allow["publication_status"] != "DUPLICATE_BLOCKED"
+
+    reset_settings_cache()
+
+
+def test_unhandled_daily_crash_emails_detailed_report_and_status_endpoint(monkeypatch):
+    monkeypatch.setenv("DAILY_SCHEDULE_ENABLED", "false")
+    reset_settings_cache()
+
+    fake_db = MagicMock()
+    fake_db.health_check.return_value = {"ok": True}
+    fake_wf_repo = MagicMock()
+    fake_wf_repo.get_latest_workflow.return_value = {
+        "workflow_id": "wf-latest-1",
+        "command": "start",
+        "workflow_status": "FAILED",
+        "approval_status": "PENDING",
+        "overall_result": "FAILED",
+        "selected_topic": "Crash Test",
+        "started_at": None,
+    }
+    fake_email_repo = MagicMock()
+    fake_email_repo.has_sent_report.return_value = False
+    fake_email_svc = MagicMock()
+    fake_email_svc.send_report.return_value = {
+        "recipient": "dest@example.com",
+        "delivery_status": "SENT",
+        "attempt_count": 1,
+        "error_message": None,
+    }
+    fake_log_repo = MagicMock()
+    fake_log_repo.get_logs_for_workflow.return_value = []
+
+    with (
+        patch.object(approval_server, "get_db_service", return_value=fake_db),
+        patch.object(approval_server, "WorkflowRepository", return_value=fake_wf_repo),
+        patch.object(approval_server, "EmailRepository", return_value=fake_email_repo),
+        patch.object(approval_server, "EmailService", return_value=fake_email_svc),
+        patch.object(approval_server, "AgentLogRepository", return_value=fake_log_repo),
+        patch.object(approval_server, "start_workflow", side_effect=RuntimeError("Chrome launch crash simulation")),
+    ):
+        res = approval_server.run_daily_job(test_mode=False, command="start")
+        assert res["ok"] is False
+        assert res["workflow_status"] == "FAILED"
+        fake_email_svc.send_report.assert_called_once()
+        mail_kwargs = fake_email_svc.send_report.call_args.kwargs
+        assert "[ACTION REQUIRED] Daily Task Failed" in mail_kwargs["subject"]
+        assert "Chrome launch crash simulation" in mail_kwargs["text_body"]
+        assert "MASTER MONITORING & MANAGER BRIEFING" in mail_kwargs["text_body"]
+
+        with TestClient(approval_server.app) as client:
+            st = client.get("/status")
+            assert st.status_code == 200
+            body = st.json()
+            assert body["running_now"] is False
+            assert body["latest_db_workflow"]["workflow_id"] == "wf-latest-1"
+
+    reset_settings_cache()
+
+
+def test_playwright_x_publisher_replaces_tagui_and_reports_steps(tmp_path, monkeypatch):
+    from publishers.x_publisher import XPublisher
+
+    monkeypatch.setenv("X_API_KEY", "")
+    monkeypatch.setenv("X_API_SECRET", "")
+    monkeypatch.setenv("X_ACCESS_TOKEN", "")
+    monkeypatch.setenv("X_ACCESS_TOKEN_SECRET", "")
+    monkeypatch.setenv("X_USE_PLAYWRIGHT", "true")
+    monkeypatch.setenv("X_USE_TAGUI", "false")
+    monkeypatch.setenv("DUPLICATE_SIMILARITY_THRESHOLD", "0.99")
+    reset_settings_cache()
+
+    fake_pub_repo = MagicMock()
+    fake_pub_repo.get_publication.return_value = None
+    fake_pub_repo.has_published_fingerprint.return_value = False
+    fake_pub_repo.get_recent_published_texts.return_value = []
+
+    fake_pw_ok = {
+        "ok": True,
+        "engine": "playwright",
+        "tagui_missing": False,
+        "script_path": str(tmp_path / "wf_pw_x.png"),
+        "external_post_id": "pw-wfpw1234",
+        "publication_url": "https://x.com/sanjay_ms/status/123456789",
+        "has_image": True,
+        "duration_s": 8.4,
+        "returncode": 0,
+        "display": ":10.0",
+        "raw_output": "\n".join(
+            [
+                "[TAGUI_STEP:SCRIPT_STARTED]",
+                "[TAGUI_STEP:PAGE_OPENED]",
+                "[TAGUI_STEP:TEXTBOX_CLICKED]",
+                "[TAGUI_STEP:TEXT_PASTED]",
+                "[TAGUI_STEP:IMAGE_ATTACHED]",
+                "[TAGUI_STEP:POST_CLICKED]",
+                "[TAGUI_STEP:POST_CONFIRMED]",
+                "Post published successfully",
+            ]
+        ),
+    }
+
+    with patch("publishers.x_publisher.XPlaywrightPublisher.publish", return_value=fake_pw_ok) as mock_pw:
+        res = XPublisher(pub_repo=fake_pub_repo).publish(
+            workflow_id="wfpw123456",
+            content_id="cid-1",
+            text="Playwright X automation live test #AI",
+            image_path=None,
+            test_mode=False,
+        )
+        mock_pw.assert_called_once()
+        assert res["publication_status"] == "PUBLISHED"
+        assert res["publication_url"] == "https://x.com/sanjay_ms/status/123456789"
+        assert res["tagui_monitor_report"]["engine"] == "playwright"
+        assert res["tagui_monitor_report"]["overall_ok"] is True
+        assert res["tagui_monitor_report"]["failed_step"] == "NONE"
+
+    fake_pw_fail = {
+        "ok": False,
+        "engine": "playwright",
+        "tagui_missing": False,
+        "script_path": str(tmp_path / "wf_pw_err.png"),
+        "has_image": True,
+        "duration_s": 5.1,
+        "returncode": 1,
+        "display": ":10.0",
+        "raw_output": "[TAGUI_STEP:SCRIPT_STARTED]\n[TAGUI_STEP:LOGIN_REQUIRED]",
+        "error": "X session not logged in (redirected to https://x.com/i/flow/login).",
+    }
+    with patch("publishers.x_publisher.XPlaywrightPublisher.publish", return_value=fake_pw_fail):
+        res_fail = XPublisher(pub_repo=fake_pub_repo).publish(
+            workflow_id="wfpwfail99",
+            content_id="cid-2",
+            text="Playwright X failure test #AI",
+            image_path=None,
+            test_mode=False,
+        )
+        assert res_fail["publication_status"] == "FAILED"
+        assert res_fail["tagui_monitor_report"]["engine"] == "playwright"
+        assert res_fail["tagui_monitor_report"]["failed_step"] == "page_opened"
+
+    # Regression check: GoogleImageFinderAgent.find_candidates exists and returns article_meta + Google Images URLs
+    from agents.image_search_pipeline import GoogleImageFinderAgent
+
+    fake_article = SimpleNamespace(
+        blocked_reason=None,
+        html='<html><head><meta property="og:image" content="https://cdn.example.com/hero.jpg"></head></html>',
+        final_url="https://example.com/story",
+        title="Story",
+    )
+    fake_gimg = SimpleNamespace(
+        blocked_reason=None,
+        html='<a href="/imgres?imgurl=https://images.example.com/chart.png&amp;tbnid=1">x</a>',
+    )
+    mock_chrome = MagicMock()
+    mock_chrome.fetch_page.side_effect = [fake_article, fake_gimg, fake_gimg]
+    with patch("agents.image_search_pipeline.ChromeBrowserTool", return_value=mock_chrome):
+        cands = GoogleImageFinderAgent().find_candidates("https://example.com/story", ["Gemini agent"], max_total=5)
+        assert [c["origin"] for c in cands][:2] == ["article_meta", "google_images_chrome"]
 
     reset_settings_cache()

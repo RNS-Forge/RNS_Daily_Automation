@@ -8,7 +8,10 @@ from typing import Any, Optional
 import requests
 from requests_oauthlib import OAuth1
 
+from agents.db_manager_agent import DBManagerAgent
 from config.settings import get_settings
+from agents.tagui_monitor_agent import TagUIMonitorAgent
+from publishers.x_playwright_publisher import XPlaywrightPublisher
 from publishers.x_tagui_publisher import XTagUIPublisher
 from repositories.publication_repository import PublicationRepository
 
@@ -108,6 +111,34 @@ class XPublisher:
                 "error_message": err,
             }
 
+        if not test_mode:
+            try:
+                raw_prev = (
+                    self.pub_repo.get_recent_published_texts("x", limit=25)
+                    if callable(getattr(self.pub_repo, "get_recent_published_texts", None))
+                    else []
+                )
+            except Exception:
+                raw_prev = []
+            if isinstance(raw_prev, list) and raw_prev:
+                is_dup, _sim, dup_err = DBManagerAgent().check_post_duplicate(text, raw_prev)
+                if is_dup:
+                    self.pub_repo.upsert_publication(
+                        workflow_id=workflow_id,
+                        platform="x",
+                        content_id=content_id,
+                        publication_status="DUPLICATE_BLOCKED",
+                        idempotency_key=idempotency_key,
+                        content_fingerprint=fingerprint,
+                        error_message=dup_err,
+                    )
+                    return {
+                        "publication_status": "DUPLICATE_BLOCKED",
+                        "external_post_id": None,
+                        "publication_url": None,
+                        "error_message": dup_err,
+                    }
+
         if test_mode:
             mock_id = f"mock-x-{workflow_id[:8]}"
             mock_url = f"https://x.com/i/web/status/{mock_id}"
@@ -129,10 +160,20 @@ class XPublisher:
             }
 
         if not self.is_configured():
-            if self.settings.X_USE_TAGUI:
-                tag_res = XTagUIPublisher().publish(workflow_id=workflow_id, text=text, image_path=image_path)
-                if tag_res.get("ok"):
-                    ext_id = tag_res.get("external_post_id") or f"tagui-{workflow_id[:8]}"
+            if self.settings.X_USE_PLAYWRIGHT or self.settings.X_USE_TAGUI:
+                browser_res = (
+                    XPlaywrightPublisher().publish(workflow_id=workflow_id, text=text, image_path=image_path)
+                    if self.settings.X_USE_PLAYWRIGHT
+                    else XTagUIPublisher().publish(workflow_id=workflow_id, text=text, image_path=image_path)
+                )
+                tagui_monitor = TagUIMonitorAgent().inspect(
+                    workflow_id=workflow_id,
+                    tag_result=browser_res,
+                    image_path=image_path,
+                )
+                if browser_res.get("ok"):
+                    ext_id = browser_res.get("external_post_id") or f"pw-{workflow_id[:8]}"
+                    pub_url = browser_res.get("publication_url")
                     self.pub_repo.upsert_publication(
                         workflow_id=workflow_id,
                         platform="x",
@@ -141,18 +182,19 @@ class XPublisher:
                         idempotency_key=idempotency_key,
                         content_fingerprint=fingerprint,
                         external_post_id=ext_id,
-                        publication_url=None,
+                        publication_url=pub_url,
                     )
                     return {
                         "publication_status": "PUBLISHED",
                         "external_post_id": ext_id,
-                        "publication_url": None,
-                        "script_path": tag_res.get("script_path"),
+                        "publication_url": pub_url,
+                        "script_path": browser_res.get("script_path"),
+                        "tagui_monitor_report": tagui_monitor,
                         "error_message": None,
                     }
 
-                status = "MANUAL_PENDING" if tag_res.get("tagui_missing") else "FAILED"
-                err_msg = self.settings.redact_secrets(tag_res.get("error") or "TagUI publishing failed.")
+                status = "MANUAL_PENDING" if browser_res.get("tagui_missing") else "FAILED"
+                err_msg = self.settings.redact_secrets(browser_res.get("error") or "X browser publishing failed.")
                 self.pub_repo.upsert_publication(
                     workflow_id=workflow_id,
                     platform="x",
@@ -166,7 +208,8 @@ class XPublisher:
                     "publication_status": status,
                     "external_post_id": None,
                     "publication_url": None,
-                    "script_path": tag_res.get("script_path"),
+                    "script_path": browser_res.get("script_path"),
+                    "tagui_monitor_report": tagui_monitor,
                     "error_message": err_msg,
                 }
 

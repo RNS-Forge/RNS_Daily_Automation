@@ -3,9 +3,11 @@ from __future__ import annotations
 import html
 import logging
 import random
+import threading
+import traceback
 import uuid
 from contextlib import asynccontextmanager
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
@@ -15,15 +17,93 @@ from apscheduler.triggers.date import DateTrigger
 from fastapi import BackgroundTasks, FastAPI, Query
 from fastapi.responses import HTMLResponse
 
+from agents.master_monitor_agent import MasterMonitoringAgent
+from agents.orchestrator import BrainManagerAgent
 from config.settings import get_settings
 from graph.workflow import resume_workflow, start_workflow
+from repositories.agent_log_repository import AgentLogRepository
+from repositories.email_repository import EmailRepository
 from repositories.workflow_repository import WorkflowRepository
 from services.approval_email_service import verify_approval_token
 from services.database_service import get_db_service
+from services.email_service import EmailService
+from services.reporting_service import ReportingService
 
 logger = logging.getLogger(__name__)
 _scheduler = BackgroundScheduler()
 JOB_ID = "aws_daily_content_job"
+_daily_job_lock = threading.Lock()
+_last_run_status: dict[str, Any] = {
+    "running_now": False,
+    "workflow_id": None,
+    "command": None,
+    "status": "IDLE",
+    "topic": None,
+    "error": None,
+    "updated_at": None,
+}
+
+
+def _send_failure_alert_email(
+    wf_id: str,
+    command: str,
+    exc: Exception,
+    tb_text: str,
+) -> None:
+    """Ensure ANY unhandled exception in daily/scheduled execution sends a full Master Monitor email."""
+    try:
+        email_repo = EmailRepository()
+        if email_repo.has_sent_report(wf_id):
+            return
+
+        logs: list[dict[str, Any]] = []
+        try:
+            logs = AgentLogRepository().get_logs_for_workflow(wf_id)
+        except Exception:
+            pass
+
+        err_msg = f"{type(exc).__name__}: {exc}\n\nTraceback:\n{tb_text[-1200:]}"
+        fail_state: dict[str, Any] = {
+            "workflow_id": wf_id,
+            "command": command,
+            "workflow_status": "FAILED",
+            "overall_result": "FAILED",
+            "selected_topic": {"article_title": "Daily Run Crashed Before Topic Selection"},
+            "agent_errors": [
+                {
+                    "agent": "DailySchedulerRunner",
+                    "category": "UNHANDLED_EXCEPTION",
+                    "message": err_msg[:1000],
+                    "attempt": 1,
+                }
+            ],
+            "fallback_history": [f"unhandled_crash:{type(exc).__name__}"],
+        }
+        master_report = MasterMonitoringAgent().audit(fail_state, agent_logs=logs)
+        manager_summary = BrainManagerAgent().review_monitoring_report(fail_state, master_report)
+        enriched = {
+            **fail_state,
+            "master_monitor_report": master_report,
+            "manager_diagnostic_summary": manager_summary,
+        }
+        report = ReportingService().build_report(enriched, logs)
+        res = EmailService().send_report(
+            subject=f"[ACTION REQUIRED] Daily Task Failed - {wf_id}",
+            text_body=report["text_body"],
+            html_body=report["html_body"],
+        )
+        email_repo.save_email_report(
+            workflow_id=wf_id,
+            recipient=res["recipient"],
+            subject=f"[ACTION REQUIRED] Daily Task Failed - {wf_id}",
+            report_body_text=report["text_body"],
+            report_body_html=report["html_body"],
+            delivery_status=res["delivery_status"],
+            attempt_count=res["attempt_count"],
+            error_message=res.get("error_message"),
+        )
+    except Exception as mail_exc:
+        logger.exception("Failed sending crash alert email for %s: %s", wf_id, mail_exc)
 
 
 def run_daily_job(
@@ -31,36 +111,95 @@ def run_daily_job(
     test_mode: bool | None = None,
     command: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Run one daily pipeline and pause at AWAITING_APPROVAL after emailing approval buttons."""
-    settings = get_settings()
-    db = get_db_service()
-    db.run_migrations()
+    """Run one daily pipeline with overlap guard and guaranteed failure alert emailing."""
+    if not _daily_job_lock.acquire(blocking=False):
+        logger.warning("Skipping overlapping run_daily_job because another run is already in progress.")
+        return {
+            "ok": False,
+            "already_running": True,
+            "workflow_id": _last_run_status.get("workflow_id"),
+            "workflow_status": "ALREADY_RUNNING",
+        }
 
+    settings = get_settings()
     wf_id = f"wf-{uuid.uuid4().hex[:10]}"
-    use_test = settings.TEST_MODE if test_mode is None else test_mode
     chosen_cmd = (command or settings.DAILY_COMMAND or "start").lower()
     if chosen_cmd not in ("start", "linkedin", "twitter"):
         chosen_cmd = "start"
-    outcome = start_workflow(
-        workflow_id=wf_id,
-        command=chosen_cmd,
-        test_mode=use_test,
-        require_human_approval=True,
-        unattended=True,
-        skip_scrape_if_queued=skip_scrape_if_queued,
-        send_approval_email_on_pause=True,
+
+    _last_run_status.update(
+        {
+            "running_now": True,
+            "workflow_id": wf_id,
+            "command": chosen_cmd,
+            "status": "RUNNING",
+            "topic": None,
+            "error": None,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
     )
-    res = outcome.get("result") or {}
-    paused_at = outcome.get("next") or []
-    wf_status = "AWAITING_APPROVAL" if "human_approval" in paused_at else res.get("workflow_status", "UNKNOWN")
-    return {
-        "ok": wf_status != "FAILED",
-        "workflow_id": wf_id,
-        "workflow_status": wf_status,
-        "topic": (res.get("selected_topic") or {}).get("article_title"),
-        "next": paused_at,
-        "result": res,
-    }
+
+    try:
+        db = get_db_service()
+        db.run_migrations()
+
+        use_test = settings.TEST_MODE if test_mode is None else test_mode
+        logger.info("Starting daily job %s (command=%s, skip_scrape=%s)", wf_id, chosen_cmd, skip_scrape_if_queued)
+        outcome = start_workflow(
+            workflow_id=wf_id,
+            command=chosen_cmd,
+            test_mode=use_test,
+            require_human_approval=True,
+            unattended=True,
+            skip_scrape_if_queued=skip_scrape_if_queued,
+            send_approval_email_on_pause=True,
+        )
+        res = outcome.get("result") or {}
+        paused_at = outcome.get("next") or []
+        wf_status = "AWAITING_APPROVAL" if "human_approval" in paused_at else res.get("workflow_status", "UNKNOWN")
+        topic_title = (res.get("selected_topic") or {}).get("article_title")
+        _last_run_status.update(
+            {
+                "running_now": False,
+                "status": wf_status,
+                "topic": topic_title,
+                "error": None if wf_status != "FAILED" else str(res.get("agent_errors") or "Workflow failed"),
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
+        )
+        logger.info("Finished daily job %s with status=%s topic=%s", wf_id, wf_status, topic_title)
+        return {
+            "ok": wf_status != "FAILED",
+            "workflow_id": wf_id,
+            "workflow_status": wf_status,
+            "topic": topic_title,
+            "next": paused_at,
+            "result": res,
+        }
+    except Exception as exc:
+        tb_text = traceback.format_exc()
+        logger.exception("Unhandled error inside run_daily_job (%s): %s", wf_id, exc)
+        _last_run_status.update(
+            {
+                "running_now": False,
+                "status": "FAILED",
+                "error": f"{type(exc).__name__}: {exc}",
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
+        )
+        try:
+            WorkflowRepository().update_workflow(wf_id, workflow_status="FAILED", overall_result="FAILED")
+        except Exception:
+            pass
+        _send_failure_alert_email(wf_id=wf_id, command=chosen_cmd, exc=exc, tb_text=tb_text)
+        return {
+            "ok": False,
+            "workflow_id": wf_id,
+            "workflow_status": "FAILED",
+            "error": str(exc),
+        }
+    finally:
+        _daily_job_lock.release()
 
 
 def _run_reject_retry_background(rejected_wf_id: str) -> None:
@@ -87,7 +226,7 @@ def pick_daily_run_time(
     settings=None,
     rng: Optional[random.Random] = None,
 ) -> datetime:
-    """Pick one randomized daily timestamp inside [07:00, 19:00) IST with 75% bias in [08:00, 11:00)."""
+    """Pick one randomized daily timestamp inside [08:00, 11:00) IST (or custom configured window/peak)."""
     cfg = settings or get_settings()
     gen = rng or random.SystemRandom()
     tz = ZoneInfo(cfg.DAILY_TIMEZONE)
@@ -119,7 +258,7 @@ def pick_daily_run_time(
 
 
 def schedule_next_daily_job(force_tomorrow: bool = False, rng: Optional[random.Random] = None) -> Optional[datetime]:
-    """Schedule the next random daily job using DateTrigger (75% 08:00-11:00, 25% 07:00-08:00 / 11:00-19:00 IST)."""
+    """Schedule the next random daily job using DateTrigger inside the configured IST window (default 08:00-11:00)."""
     settings = get_settings()
     if not settings.DAILY_SCHEDULE_ENABLED:
         return None
@@ -195,12 +334,18 @@ def health():
     settings = get_settings()
     job = _scheduler.get_job(JOB_ID) if _scheduler.running else None
     mode = "random_window" if settings.DAILY_RANDOM_WINDOW_ENABLED else "fixed_cron"
-    window_desc = (
-        f"{settings.DAILY_WINDOW_START}-{settings.DAILY_WINDOW_END} "
-        f"({int(settings.DAILY_PEAK_WEIGHT * 100)}% {settings.DAILY_PEAK_START}-{settings.DAILY_PEAK_END}, {settings.DAILY_TIMEZONE})"
-        if settings.DAILY_RANDOM_WINDOW_ENABLED
-        else f"{settings.DAILY_RUN_TIME} ({settings.DAILY_TIMEZONE})"
-    )
+    if not settings.DAILY_RANDOM_WINDOW_ENABLED:
+        window_desc = f"{settings.DAILY_RUN_TIME} ({settings.DAILY_TIMEZONE})"
+    elif (
+        settings.DAILY_WINDOW_START == settings.DAILY_PEAK_START
+        and settings.DAILY_WINDOW_END == settings.DAILY_PEAK_END
+    ) or settings.DAILY_PEAK_WEIGHT >= 1.0:
+        window_desc = f"random {settings.DAILY_WINDOW_START}-{settings.DAILY_WINDOW_END} ({settings.DAILY_TIMEZONE})"
+    else:
+        window_desc = (
+            f"{settings.DAILY_WINDOW_START}-{settings.DAILY_WINDOW_END} "
+            f"({int(settings.DAILY_PEAK_WEIGHT * 100)}% {settings.DAILY_PEAK_START}-{settings.DAILY_PEAK_END}, {settings.DAILY_TIMEZONE})"
+        )
     return {
         "status": "ok",
         "db_ok": get_db_service().health_check().get("ok", False),
@@ -211,16 +356,47 @@ def health():
     }
 
 
+@app.get("/status")
+def service_status():
+    latest_wf = None
+    try:
+        wf = WorkflowRepository().get_latest_workflow()
+        if wf:
+            latest_wf = {
+                "workflow_id": wf.get("workflow_id"),
+                "command": wf.get("command"),
+                "workflow_status": wf.get("workflow_status"),
+                "approval_status": wf.get("approval_status"),
+                "overall_result": wf.get("overall_result"),
+                "selected_topic": wf.get("selected_topic"),
+                "started_at": wf["started_at"].isoformat() if wf.get("started_at") else None,
+            }
+    except Exception as exc:
+        latest_wf = {"error": str(exc)}
+    return {
+        "running_now": _daily_job_lock.locked(),
+        "last_run": _last_run_status,
+        "latest_db_workflow": latest_wf,
+    }
+
+
 @app.post("/daily-run")
 def trigger_daily_run(
     background_tasks: BackgroundTasks,
     command: Optional[str] = Query(default=None, description="Optional override: start | linkedin | twitter"),
 ):
+    if _daily_job_lock.locked():
+        return {
+            "started": False,
+            "already_running": True,
+            "active_run": _last_run_status,
+            "message": "A daily run is already in progress; check GET /status for live progress.",
+        }
     background_tasks.add_task(run_daily_job, False, None, command)
     return {
         "started": True,
         "command": command or get_settings().DAILY_COMMAND,
-        "message": "Daily run triggered; approval email will be sent when draft is ready.",
+        "message": "Daily run triggered; approval or failure alert email will be sent automatically.",
     }
 
 
@@ -263,10 +439,25 @@ def handle_email_approval(
     if action == "post":
         cmd = (wf_row.get("command") or "start").lower()
         approval_choice = "APPROVE_LINKEDIN_ONLY" if cmd == "linkedin" else ("APPROVE_X_ONLY" if cmd == "twitter" else "APPROVE_BOTH")
-        outcome = resume_workflow(
-            workflow_id=wf,
-            resume_payload={"approval_status": approval_choice, "notes": "Approved via email POST button"},
-        )
+        try:
+            outcome = resume_workflow(
+                workflow_id=wf,
+                resume_payload={"approval_status": approval_choice, "notes": "Approved via email POST button"},
+            )
+        except Exception as exc:
+            tb_text = traceback.format_exc()
+            logger.exception("Approval resume_workflow failed for %s: %s", wf, exc)
+            try:
+                WorkflowRepository().update_workflow(wf, workflow_status="FAILED", overall_result="FAILED")
+            except Exception:
+                pass
+            _send_failure_alert_email(wf_id=wf, command=cmd, exc=exc, tb_text=tb_text)
+            return _html_page(
+                "Publishing Failed — Alert Email Sent",
+                f"<p>Workflow <code>{html.escape(wf)}</code> encountered an error: <code>{html.escape(str(exc))}</code>.</p>"
+                "<p>A detailed Master Monitoring error report has been emailed to you.</p>",
+                status_code=500,
+            )
         res = outcome.get("result") or {}
         urls = res.get("publication_urls") or {}
         return _html_page(

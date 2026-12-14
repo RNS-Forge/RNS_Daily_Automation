@@ -18,46 +18,28 @@ class SourceSpec:
 
 DEFAULT_SOURCES: list[SourceSpec] = [
     SourceSpec(
-        name="The Rundown AI",
-        url="https://www.therundown.ai/",
-        source_type="web",
-        priority=12,
-    ),
-    SourceSpec(
         name="TechCrunch AI",
         url="https://techcrunch.com/category/artificial-intelligence/",
         source_type="web",
-        priority=12,
+        priority=14,
     ),
     SourceSpec(
-        name="OpenAI News",
-        url="https://openai.com/news/",
+        name="The Decoder",
+        url="https://the-decoder.com/",
         source_type="web",
         priority=14,
     ),
     SourceSpec(
-        name="Hugging Face Blog",
-        url="https://huggingface.co/blog",
+        name="VentureBeat AI",
+        url="https://venturebeat.com/category/ai",
         source_type="web",
         priority=14,
     ),
     SourceSpec(
-        name="Google DeepMind Blog",
-        url="https://deepmind.google/discover/blog/",
+        name="MIT Technology Review",
+        url="https://www.technologyreview.com/",
         source_type="web",
         priority=14,
-    ),
-    SourceSpec(
-        name="Hacker News",
-        url="https://news.ycombinator.com/",
-        source_type="hn",
-        priority=10,
-    ),
-    SourceSpec(
-        name="Hugging Face Papers",
-        url="https://huggingface.co/papers",
-        source_type="papers",
-        priority=13,
     ),
 ]
 

@@ -142,7 +142,7 @@ class TrendDiscoveryAgent:
             )
             fallbacks.append("dedup_relaxed_for_test_mode")
 
-        saved_rows = self.topic_repo.save_discovered_topics(workflow_id, unique_cands[:15])
+        saved_rows = self.topic_repo.save_discovered_topics(workflow_id, unique_cands[:20])
         if not saved_rows:
             queued = self.topic_repo.get_unselected_topics(limit=10)
             if queued:

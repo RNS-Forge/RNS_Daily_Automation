@@ -177,19 +177,17 @@ class ImageCreationAgent:
                     },
                 )
             except Exception as exc:
-                logger.warning("Google image search failed (%s).", exc)
+                logger.warning("Google image search failed (%s). Generation fallback is strictly disabled.", exc)
                 prep_fallbacks.append(f"google_search_failed:{exc}")
-                if not self.settings.ALLOW_GENERATED_IMAGES or (self.settings.IMAGE_FALLBACK_PROVIDER or "none").lower() in ("", "none"):
-                    if self.settings.ALLOW_TEXT_ONLY_IF_IMAGE_FAILS:
-                        prep_fallbacks.append("text_only_no_generated_image")
-                        return {
-                            "image_path": None,
-                            "image_metadata": {"error": str(exc)},
-                            "image_status": "SKIPPED_NO_MATCH",
-                            "fallbacks": prep_fallbacks,
-                        }
-                    raise RuntimeError(f"IMAGE_SEARCH_FAILED: {exc}") from exc
-                primary = self.settings.IMAGE_FALLBACK_PROVIDER
+                if self.settings.ALLOW_TEXT_ONLY_IF_IMAGE_FAILS:
+                    prep_fallbacks.append("text_only_no_generated_image")
+                    return {
+                        "image_path": None,
+                        "image_metadata": {"error": str(exc), "provider": "google_image_search"},
+                        "image_status": "SKIPPED_NO_MATCH",
+                        "fallbacks": prep_fallbacks,
+                    }
+                raise RuntimeError(f"IMAGE_SEARCH_FAILED: {exc}") from exc
 
         if plan is None:
             plan, extra_fb = self.prepare_prompt(selected_topic, research_notes, test_mode=test_mode)

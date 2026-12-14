@@ -101,6 +101,50 @@ class BrainManagerAgent:
             "overall_result": overall,
         }
 
+    def review_monitoring_report(
+        self,
+        state: dict[str, Any],
+        master_report: dict[str, Any],
+    ) -> dict[str, Any]:
+        """
+        Receive MasterMonitoringAgent + TagUIMonitorAgent diagnostics and prepare
+        the Manager executive summary included in the final email report.
+        """
+        health = master_report.get("health_status", "HEALTHY")
+        findings = master_report.get("findings") or []
+        tagui = master_report.get("tagui_monitor_report") or {}
+        li_status = state.get("linkedin_publication_status", "NOT_STARTED")
+        x_status = state.get("x_publication_status", "NOT_STARTED")
+        img_status = state.get("image_status", "NOT_STARTED")
+
+        if not findings:
+            headline = "All workflow agents, Google image sourcing, LinkedIn, and X TagUI checks passed cleanly."
+        else:
+            top_issues = "; ".join(f"{f['component']}: {f['issue']}" for f in findings[:3])
+            headline = f"Health={health} ({len(findings)} finding(s)): {top_issues}"
+
+        action_items = [
+            f"[{f['severity']}] {f['component']} -> {f['how_to_fix']}"
+            for f in findings
+            if f.get("severity") in ("CRITICAL", "WARNING")
+        ]
+
+        return {
+            "reported_by": "MasterMonitoringAgent",
+            "reviewed_by": self.name,
+            "health_status": health,
+            "runtime_environment": master_report.get("runtime_environment", "unknown"),
+            "headline": headline,
+            "platform_snapshot": {
+                "linkedin": li_status,
+                "x": x_status,
+                "image": img_status,
+                "tagui_failed_step": tagui.get("failed_step", "N/A"),
+            },
+            "findings": findings,
+            "action_items": action_items,
+        }
+
 
 # Backwards-compatible alias for existing imports/logs
 ManagerOrchestratorAgent = BrainManagerAgent

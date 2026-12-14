@@ -74,6 +74,10 @@ USEFULNESS_KEYWORDS = (
 SKIP_URL_PATTERNS = (
     "/tag/",
     "/tags/",
+    "/topic/",
+    "/newsletter",
+    "/podcast",
+    "/video",
     "/author/",
     "/category/",
     "/about",

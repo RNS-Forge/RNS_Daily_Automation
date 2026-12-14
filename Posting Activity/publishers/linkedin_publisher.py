@@ -7,6 +7,7 @@ from typing import Any, Optional
 
 import httpx
 
+from agents.db_manager_agent import DBManagerAgent
 from config.settings import get_settings
 from repositories.publication_repository import PublicationRepository
 
@@ -98,6 +99,34 @@ class LinkedInPublisher:
                 "publication_url": None,
                 "error_message": err,
             }
+
+        if not test_mode:
+            try:
+                raw_prev = (
+                    self.pub_repo.get_recent_published_texts("linkedin", limit=25)
+                    if callable(getattr(self.pub_repo, "get_recent_published_texts", None))
+                    else []
+                )
+            except Exception:
+                raw_prev = []
+            if isinstance(raw_prev, list) and raw_prev:
+                is_dup, _sim, dup_err = DBManagerAgent().check_post_duplicate(text, raw_prev)
+                if is_dup:
+                    self.pub_repo.upsert_publication(
+                        workflow_id=workflow_id,
+                        platform="linkedin",
+                        content_id=content_id,
+                        publication_status="DUPLICATE_BLOCKED",
+                        idempotency_key=idempotency_key,
+                        content_fingerprint=fingerprint,
+                        error_message=dup_err,
+                    )
+                    return {
+                        "publication_status": "DUPLICATE_BLOCKED",
+                        "external_post_id": None,
+                        "publication_url": None,
+                        "error_message": dup_err,
+                    }
 
         if test_mode:
             mock_id = f"urn:li:share:mock-{workflow_id[:8]}"

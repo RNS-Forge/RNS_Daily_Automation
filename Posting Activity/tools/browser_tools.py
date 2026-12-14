@@ -44,6 +44,15 @@ def _detect_challenge(title: str, text: str, html: str) -> Optional[str]:
     return None
 
 
+def _safe_body_text(page, html: str) -> str:
+    try:
+        return (page.inner_text("body", timeout=5000) or "").strip()
+    except Exception:
+        from bs4 import BeautifulSoup
+
+        return BeautifulSoup(html or "", "lxml").get_text(" ", strip=True)
+
+
 def _focus_chrome_window() -> None:
     try:
         from pywinauto import Desktop
@@ -112,6 +121,9 @@ class ChromeBrowserTool:
                         "--no-first-run",
                         "--no-default-browser-check",
                         "--no-sandbox",
+                        "--disable-dev-shm-usage",
+                        "--disable-gpu",
+                        "--disable-extensions",
                     ],
                 }
                 if self.chrome_path:
@@ -141,7 +153,7 @@ class ChromeBrowserTool:
                 final_url = page.url
                 title = (page.title() or "").strip()
                 html = page.content() or ""
-                text = (page.inner_text("body") or "").strip()
+                text = _safe_body_text(page, html)
                 blocked = _detect_challenge(title, text, html)
                 return ChromeFetchResult(
                     url=url,
@@ -172,6 +184,9 @@ class ChromeBrowserTool:
                     "--no-first-run",
                     "--no-default-browser-check",
                     "--no-sandbox",
+                    "--disable-dev-shm-usage",
+                    "--disable-gpu",
+                    "--disable-extensions",
                 ],
             }
             if self.chrome_path:
@@ -203,7 +218,7 @@ class ChromeBrowserTool:
                         final_url = page.url
                         title = (page.title() or "").strip()
                         html = page.content() or ""
-                        text = (page.inner_text("body") or "").strip()
+                        text = _safe_body_text(page, html)
                         blocked = _detect_challenge(title, text, html)
                         results.append(
                             ChromeFetchResult(
@@ -224,6 +239,10 @@ class ChromeBrowserTool:
                         except Exception:
                             pass
             finally:
+                try:
+                    context.close()
+                except Exception:
+                    pass
                 try:
                     browser.close()
                 except Exception:

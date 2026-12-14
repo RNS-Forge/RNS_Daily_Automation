@@ -10,6 +10,7 @@ from langgraph.types import interrupt
 from agents.fact_checker_agent import FactCheckingAgent
 from agents.image_agent import ImageCreationAgent
 from agents.linkedin_agent import LinkedInContentAgent
+from agents.master_monitor_agent import MasterMonitoringAgent
 from agents.orchestrator import BrainManagerAgent
 from agents.quality_agent import QualityReviewAgent
 from agents.research_agent import ResearchAgent
@@ -29,6 +30,7 @@ from services.email_service import EmailService
 from services.reporting_service import ReportingService, compute_overall_status
 
 logger = logging.getLogger(__name__)
+_publish_started_at: dict[str, float] = {}
 
 _orchestrator = BrainManagerAgent()
 _trend_agent = TrendDiscoveryAgent()
@@ -38,6 +40,7 @@ _linkedin_agent = LinkedInContentAgent()
 _x_agent = XContentAgent()
 _image_agent = ImageCreationAgent()
 _quality_agent = QualityReviewAgent()
+_master_monitor = MasterMonitoringAgent()
 
 
 def _log_exec(
@@ -100,7 +103,7 @@ def trend_discovery_node(state: WorkflowState) -> dict[str, Any]:
     try:
         res = _trend_agent.discover(
             workflow_id=wf_id,
-            max_per_source=5,
+            max_per_source=8,
             test_mode=test_mode,
             skip_scrape_if_queued=bool(state.get("skip_scrape_if_queued", False)),
         )
@@ -157,7 +160,7 @@ def topic_selection_node(state: WorkflowState) -> dict[str, Any]:
                 build_error_record(
                     _orchestrator.name,
                     FailureCategory.NO_TRENDING_TOPICS,
-                    f"No eligible non-duplicate topics outside 2-day cooldown ({guard_notes[:2]}).",
+                    f"All discovered topics matched 100% duplicate already-published posts ({guard_notes[:2]}).",
                 )
             ],
         }
@@ -594,6 +597,9 @@ def human_approval_node(state: WorkflowState) -> dict[str, Any]:
 
 
 def publishing_decision_node(state: WorkflowState) -> dict[str, Any]:
+    wf_id = state.get("workflow_id")
+    if wf_id:
+        _publish_started_at[wf_id] = time.perf_counter()
     return {
         "current_agent": _orchestrator.name,
         "current_stage": "PUBLISHING_DECISION",
@@ -637,6 +643,20 @@ def x_publisher_node(state: WorkflowState) -> dict[str, Any]:
         test_mode=bool(state.get("test_mode", False)),
     )
     out: dict[str, Any] = {"x_publication_status": res["publication_status"]}
+    if res.get("tagui_monitor_report"):
+        tm = res["tagui_monitor_report"]
+        out["tagui_monitor_report"] = tm
+        _log_exec(
+            wf_id,
+            "TagUIMonitorAgent",
+            tm.get("status", "COMPLETED"),
+            f"script={tm.get('script_path')}",
+            f"failed_step={tm.get('failed_step')} steps={tm.get('steps')}",
+            None if tm.get("overall_ok") else tm.get("cause"),
+            0,
+            time.perf_counter(),
+            datetime.now(timezone.utc),
+        )
     if res.get("external_post_id"):
         out["publication_ids"] = {"x": res["external_post_id"]}
     if res.get("publication_url"):
@@ -689,10 +709,52 @@ def update_supabase_node(state: WorkflowState) -> dict[str, Any]:
 
 def generate_email_report_node(state: WorkflowState) -> dict[str, Any]:
     wf_id = state["workflow_id"]
+    settings = get_settings()
+    wait_target = int(getattr(settings, "X_POST_WAIT_BEFORE_REPORT_SECONDS", 0) or 0)
+    started_ts = _publish_started_at.pop(wf_id, None)
+    if (
+        wait_target > 0
+        and not state.get("test_mode")
+        and (settings.X_USE_TAGUI or settings.X_USE_PLAYWRIGHT)
+        and "x" in (state.get("selected_platforms") or [])
+        and state.get("approval_status") in ("APPROVE_BOTH", "APPROVE_X_ONLY")
+    ):
+        elapsed = (time.perf_counter() - started_ts) if started_ts is not None else 0.0
+        remaining = max(0.0, float(wait_target) - elapsed)
+        if remaining > 0:
+            logger.info(
+                "Waiting %.1fs before sending final email report so X TagUI posting finishes cleanly.",
+                remaining,
+            )
+            time.sleep(remaining)
+
+    mon_t0 = time.perf_counter()
+    mon_dt = datetime.now(timezone.utc)
     logs = AgentLogRepository().get_logs_for_workflow(wf_id)
-    report = ReportingService().build_report(state, logs)
+    master_report = _master_monitor.audit(state, agent_logs=logs)
+    manager_summary = _orchestrator.review_monitoring_report(state, master_report)
+    _log_exec(
+        wf_id,
+        _master_monitor.name,
+        "COMPLETED",
+        f"logs={len(logs)}",
+        f"health={master_report.get('health_status')} findings={len(master_report.get('findings') or [])}",
+        None,
+        0,
+        mon_t0,
+        mon_dt,
+    )
+    logs = AgentLogRepository().get_logs_for_workflow(wf_id)
+    enriched_state = {
+        **state,
+        "master_monitor_report": master_report,
+        "manager_diagnostic_summary": manager_summary,
+    }
+    report = ReportingService().build_report(enriched_state, logs)
     return {
         "current_stage": "EMAIL_REPORT_GENERATED",
+        "master_monitor_report": master_report,
+        "manager_diagnostic_summary": manager_summary,
         "email_report_details": report,
     }
 

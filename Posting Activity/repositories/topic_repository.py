@@ -11,10 +11,23 @@ class TopicRepository:
         self.db = db or get_db_service()
 
     def existing_fingerprints(self) -> set[str]:
+        """Return fingerprints ONLY for topics actually published or currently awaiting/running approval."""
         with self.db.connection() as conn:
             with conn.cursor() as cur:
-                cur.execute("SELECT content_fingerprint FROM public.discovered_topics;")
-                return {r["content_fingerprint"] for r in cur.fetchall()}
+                cur.execute(
+                    """
+                    SELECT DISTINCT dt.content_fingerprint
+                    FROM public.discovered_topics dt
+                    LEFT JOIN public.workflows w ON w.workflow_id = dt.workflow_id
+                    LEFT JOIN public.publications p ON p.workflow_id = dt.workflow_id
+                    WHERE dt.is_selected = TRUE
+                      AND (
+                          p.publication_status IN ('PUBLISHED', 'MOCK_PUBLISHED')
+                          OR (w.workflow_status = 'AWAITING_APPROVAL' AND w.started_at >= NOW() - INTERVAL '24 hours')
+                      );
+                    """
+                )
+                return {r["content_fingerprint"] for r in cur.fetchall() if r.get("content_fingerprint")}
 
     def get_unselected_topics(self, limit: int = 10) -> list[dict[str, Any]]:
         with self.db.connection() as conn:
@@ -43,7 +56,29 @@ class TopicRepository:
                             (workflow_id, topic, article_title, source_url, source_name,
                              published_at, topic_score, content_fingerprint, raw_snippet)
                         VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-                        ON CONFLICT (content_fingerprint) DO NOTHING
+                        ON CONFLICT (content_fingerprint) DO UPDATE SET
+                            workflow_id = EXCLUDED.workflow_id,
+                            topic = EXCLUDED.topic,
+                            article_title = EXCLUDED.article_title,
+                            source_url = EXCLUDED.source_url,
+                            source_name = EXCLUDED.source_name,
+                            topic_score = EXCLUDED.topic_score,
+                            raw_snippet = EXCLUDED.raw_snippet,
+                            is_selected = FALSE,
+                            discovered_at = NOW()
+                        WHERE NOT EXISTS (
+                            SELECT 1
+                            FROM public.publications p
+                            WHERE p.workflow_id = public.discovered_topics.workflow_id
+                              AND p.publication_status IN ('PUBLISHED', 'MOCK_PUBLISHED')
+                        )
+                        AND NOT EXISTS (
+                            SELECT 1
+                            FROM public.workflows w
+                            WHERE w.workflow_id = public.discovered_topics.workflow_id
+                              AND w.workflow_status = 'AWAITING_APPROVAL'
+                              AND w.started_at >= NOW() - INTERVAL '24 hours'
+                        )
                         RETURNING *;
                         """,
                         (
@@ -105,7 +140,7 @@ class TopicRepository:
         return dict(row)
 
     def get_processed_topic_keys(self) -> list[dict[str, Any]]:
-        """Return all previously selected or published topics to prevent exact duplicates."""
+        """Return only actually published or active/awaiting-approval topics (never unselected or failed rows)."""
         with self.db.connection() as conn:
             with conn.cursor() as cur:
                 cur.execute(
@@ -115,14 +150,16 @@ class TopicRepository:
                     LEFT JOIN public.workflows w ON w.workflow_id = dt.workflow_id
                     LEFT JOIN public.publications p ON p.workflow_id = dt.workflow_id
                     WHERE dt.is_selected = TRUE
-                       OR p.publication_status IN ('PUBLISHED', 'MOCK_PUBLISHED', 'AWAITING_APPROVAL')
-                       OR (w.selected_topic IS NOT NULL AND w.workflow_status NOT IN ('FAILED', 'CANCELLED_TODAY', 'REJECTED'));
+                      AND (
+                          p.publication_status IN ('PUBLISHED', 'MOCK_PUBLISHED')
+                          OR (w.workflow_status = 'AWAITING_APPROVAL' AND w.started_at >= NOW() - INTERVAL '24 hours')
+                      );
                     """
                 )
                 return [dict(r) for r in cur.fetchall()]
 
     def get_recent_topics_within_days(self, days: int = 2) -> list[dict[str, Any]]:
-        """Return topics/posts selected or published within the last N days for related-topic cooldown."""
+        """Return published or active topics selected within the last N days."""
         with self.db.connection() as conn:
             with conn.cursor() as cur:
                 cur.execute(
@@ -132,11 +169,12 @@ class TopicRepository:
                     FROM public.discovered_topics dt
                     LEFT JOIN public.workflows w ON w.workflow_id = dt.workflow_id
                     LEFT JOIN public.publications p ON p.workflow_id = dt.workflow_id
-                    WHERE (
-                        dt.is_selected = TRUE
-                        OR p.publication_status IN ('PUBLISHED', 'MOCK_PUBLISHED', 'AWAITING_APPROVAL')
-                    )
-                    AND COALESCE(p.published_at, w.started_at, dt.discovered_at) >= NOW() - (%s * INTERVAL '1 day')
+                    WHERE dt.is_selected = TRUE
+                      AND (
+                          p.publication_status IN ('PUBLISHED', 'MOCK_PUBLISHED')
+                          OR (w.workflow_status = 'AWAITING_APPROVAL' AND w.started_at >= NOW() - INTERVAL '24 hours')
+                      )
+                      AND COALESCE(p.published_at, w.started_at, dt.discovered_at) >= NOW() - (%s * INTERVAL '1 day')
                     ORDER BY activity_at DESC;
                     """,
                     (int(days),),
@@ -198,67 +236,3 @@ class TopicRepository:
                 row = cur.fetchone()
             conn.commit()
         return dict(row)
-
-    def get_processed_topic_keys(self) -> list[dict[str, Any]]:
-        """Return all previously selected or published topics to prevent exact duplicates."""
-        with self.db.connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    SELECT DISTINCT dt.article_title, dt.source_url, dt.content_fingerprint, dt.discovered_at
-                    FROM public.discovered_topics dt
-                    LEFT JOIN public.workflows w ON w.workflow_id = dt.workflow_id
-                    LEFT JOIN public.publications p ON p.workflow_id = dt.workflow_id
-                    WHERE dt.is_selected = TRUE
-                       OR p.publication_status IN ('PUBLISHED', 'MOCK_PUBLISHED', 'AWAITING_APPROVAL')
-                       OR (w.selected_topic IS NOT NULL AND w.workflow_status NOT IN ('FAILED', 'CANCELLED_TODAY', 'REJECTED'));
-                    """
-                )
-                return [dict(r) for r in cur.fetchall()]
-
-    def get_recent_topics_within_days(self, days: int = 2) -> list[dict[str, Any]]:
-        """Return topics/posts selected or published within the last N days for related-topic cooldown."""
-        with self.db.connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    SELECT dt.article_title, dt.source_url, dt.content_fingerprint,
-                           COALESCE(p.published_at, w.started_at, dt.discovered_at) AS activity_at
-                    FROM public.discovered_topics dt
-                    LEFT JOIN public.workflows w ON w.workflow_id = dt.workflow_id
-                    LEFT JOIN public.publications p ON p.workflow_id = dt.workflow_id
-                    WHERE (
-                        dt.is_selected = TRUE
-                        OR p.publication_status IN ('PUBLISHED', 'MOCK_PUBLISHED', 'AWAITING_APPROVAL')
-                    )
-                    AND COALESCE(p.published_at, w.started_at, dt.discovered_at) >= NOW() - (%s * INTERVAL '1 day')
-                    ORDER BY activity_at DESC;
-                    """,
-                    (int(days),),
-                )
-                return [dict(r) for r in cur.fetchall()]
-
-    def get_recent_linkedin_templates(self, limit: int = 5) -> list[str]:
-        """Return recent LinkedIn template_style IDs from workflow snapshots or generated content."""
-        with self.db.connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    SELECT COALESCE(
-                        w.state_snapshot->'linkedin_content'->>'template_style',
-                        gc.image_metadata->>'template_style'
-                    ) AS template_style
-                    FROM public.workflows w
-                    LEFT JOIN public.generated_content gc
-                      ON gc.workflow_id = w.workflow_id AND gc.platform = 'linkedin'
-                    WHERE w.workflow_status NOT IN ('FAILED', 'CANCELLED_TODAY', 'REJECTED')
-                      AND COALESCE(
-                        w.state_snapshot->'linkedin_content'->>'template_style',
-                        gc.image_metadata->>'template_style'
-                      ) IS NOT NULL
-                    ORDER BY w.started_at DESC
-                    LIMIT %s;
-                    """,
-                    (int(limit),),
-                )
-                return [str(r["template_style"]) for r in cur.fetchall() if r.get("template_style")]

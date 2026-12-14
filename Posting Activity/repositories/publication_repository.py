@@ -108,3 +108,22 @@ class PublicationRepository:
                     (int(limit),),
                 )
                 return [dict(r) for r in cur.fetchall()]
+
+    def get_recent_published_texts(self, platform: str, limit: int = 25) -> list[str]:
+        """Return recent published post bodies for >50% duplicate checking."""
+        with self.db.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT gc.post_content
+                    FROM public.publications p
+                    JOIN public.generated_content gc
+                      ON gc.workflow_id = p.workflow_id AND gc.platform = p.platform
+                    WHERE p.platform = %s
+                      AND p.publication_status IN ('PUBLISHED', 'MOCK_PUBLISHED')
+                    ORDER BY p.published_at DESC NULLS LAST
+                    LIMIT %s;
+                    """,
+                    (platform, int(limit)),
+                )
+                return [str(r["post_content"]) for r in cur.fetchall() if r.get("post_content")]

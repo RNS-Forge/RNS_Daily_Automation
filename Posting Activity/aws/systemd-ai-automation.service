@@ -5,7 +5,10 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+User=ubuntu
 WorkingDirectory=/opt/ai-content-automation
+Environment=PYTHONUNBUFFERED=1
+Environment=DISPLAY=:10.0
 EnvironmentFile=/opt/ai-content-automation/.env
 ExecStart=/opt/ai-content-automation/.venv/bin/python main.py serve-aws
 Restart=always

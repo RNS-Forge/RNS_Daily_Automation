@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import re
+from difflib import SequenceMatcher
 from typing import Any, Optional
 from urllib.parse import urlparse, urlunparse
 
@@ -41,24 +42,48 @@ def extract_topic_tokens(text: str) -> set[str]:
     return {tok for tok in cleaned.split() if len(tok) >= 3 and tok not in TOPIC_STOPWORDS}
 
 
-def topics_are_related(title_a: str, title_b: str) -> tuple[bool, float]:
-    """Return (is_related, similarity) using distinctive keyword overlap."""
-    tokens_a = extract_topic_tokens(title_a)
-    tokens_b = extract_topic_tokens(title_b)
-    if not tokens_a or not tokens_b:
-        return False, 0.0
+def compute_duplicate_ratio(text_a: str, text_b: str) -> float:
+    """
+    Compute duplicate similarity in [0.0, 1.0] between two topics or post bodies.
+    Uses distinctive non-stopword overlap plus normalized sequence ratio.
+    """
+    norm_a = normalize_title(text_a)
+    norm_b = normalize_title(text_b)
+    if not norm_a or not norm_b:
+        return 0.0
+    if norm_a == norm_b:
+        return 1.0
 
-    shared = tokens_a & tokens_b
-    union = tokens_a | tokens_b
-    jaccard = len(shared) / max(1, len(union))
-    min_containment = len(shared) / max(1, min(len(tokens_a), len(tokens_b)))
+    tokens_a = extract_topic_tokens(norm_a)
+    tokens_b = extract_topic_tokens(norm_b)
+    token_ratio = 0.0
+    if tokens_a and tokens_b:
+        shared = tokens_a & tokens_b
+        jaccard = len(shared) / max(1, len(tokens_a | tokens_b))
+        containment = len(shared) / max(1, min(len(tokens_a), len(tokens_b)))
+        # Single-word overlap on tiny 2-word titles shouldn't exceed 50% unless Jaccard agrees or sequence aligns
+        if len(shared) >= 2:
+            token_ratio = max(jaccard, containment)
+        else:
+            token_ratio = jaccard
 
-    is_rel = (
-        jaccard >= 0.38
-        or (len(shared) >= 2 and min_containment >= 0.5)
-        or len(shared) >= 3
-    )
-    return is_rel, round(max(jaccard, min_containment), 3)
+    seq_ratio = SequenceMatcher(None, norm_a, norm_b).ratio()
+    return round(max(token_ratio, seq_ratio), 3)
+
+
+def topics_are_related(
+    title_a: str,
+    title_b: str,
+    threshold: Optional[float] = None,
+) -> tuple[bool, float]:
+    """
+    Return (is_duplicate, similarity).
+    With default DUPLICATE_SIMILARITY_THRESHOLD=0.99, ONLY 100% identical topics/posts
+    are blocked; anything less than 100% duplicate is allowed.
+    """
+    thr = float(threshold if threshold is not None else getattr(get_settings(), "DUPLICATE_SIMILARITY_THRESHOLD", 0.99))
+    sim = compute_duplicate_ratio(title_a, title_b)
+    return sim >= thr, sim
 
 
 class DBManagerAgent:
@@ -145,19 +170,45 @@ class DBManagerAgent:
             return False, "EXACT_DUPLICATE_TITLE"
 
         days = int(memory.get("cooldown_days", 2))
-        for prev in memory.get("recent_items", []):
-            prev_title = str(prev.get("article_title") or "")
-            is_rel, score = topics_are_related(title, prev_title)
-            if is_rel:
-                return False, f"RELATED_COOLDOWN_{days}D (sim={score}, prev='{prev_title[:55]}')"
+        thr = float(getattr(get_settings(), "DUPLICATE_SIMILARITY_THRESHOLD", 0.99))
+        if thr < 0.99:
+            for prev in memory.get("recent_items", []):
+                prev_title = str(prev.get("article_title") or "")
+                is_dup, score = topics_are_related(title, prev_title, threshold=thr)
+                if is_dup:
+                    pct = int(round(score * 100))
+                    return False, f"DUPLICATE_{days}D (dup={pct}%, prev='{prev_title[:55]}')"
 
         return True, "ELIGIBLE"
+
+    def check_post_duplicate(
+        self,
+        post_text: str,
+        previous_posts: list[str],
+        threshold: Optional[float] = None,
+    ) -> tuple[bool, float, str]:
+        """Return (is_blocked, max_similarity, reason). Blocks ONLY if 100% same (>= threshold, default 0.99)."""
+        thr = float(threshold if threshold is not None else getattr(get_settings(), "DUPLICATE_SIMILARITY_THRESHOLD", 0.99))
+        best_sim = 0.0
+        best_prev = ""
+        norm_new = normalize_title(post_text)
+        for prev in previous_posts or []:
+            if norm_new and norm_new == normalize_title(prev):
+                return True, 1.0, f"Post is 100% identical to an already published post ('{prev[:70]}...'); blocking publish."
+            sim = compute_duplicate_ratio(post_text, prev)
+            if sim > best_sim:
+                best_sim = sim
+                best_prev = prev[:70]
+        if best_sim >= thr:
+            pct = int(round(best_sim * 100))
+            return True, best_sim, f"Post is {pct}% duplicate of previous post '{best_prev}...'; blocking publish."
+        return False, best_sim, "OK"
 
     def filter_eligible_candidates(
         self,
         candidates: list[dict[str, Any]],
         cooldown_days: Optional[int] = None,
-        allow_within_batch_related: bool = False,
+        allow_within_batch_related: bool = True,
     ) -> tuple[list[dict[str, Any]], list[str]]:
         memory = self.load_memory(cooldown_days=cooldown_days)
         eligible: list[dict[str, Any]] = []

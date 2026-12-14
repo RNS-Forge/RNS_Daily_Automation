@@ -68,6 +68,9 @@ class WorkflowState(TypedDict, total=False):
 
     email_report_status: str
     email_report_details: dict[str, Any]
+    tagui_monitor_report: dict[str, Any]
+    master_monitor_report: dict[str, Any]
+    manager_diagnostic_summary: dict[str, Any]
     overall_result: str
 
     started_at: str
