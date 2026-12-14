@@ -122,6 +122,9 @@ class Settings(BaseSettings):
     DAILY_PEAK_START: str = "08:00"
     DAILY_PEAK_END: str = "11:00"
     DAILY_PEAK_WEIGHT: float = 1.0
+    DAILY_SECOND_SLOT_ENABLED: bool = True
+    DAILY_EVENING_WINDOW_START: str = "16:00"
+    DAILY_EVENING_WINDOW_END: str = "19:00"
 
     # LinkedIn Official API
     LINKEDIN_CLIENT_ID: str = ""

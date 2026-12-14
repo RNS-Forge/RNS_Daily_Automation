@@ -32,6 +32,7 @@ from services.reporting_service import ReportingService
 logger = logging.getLogger(__name__)
 _scheduler = BackgroundScheduler()
 JOB_ID = "aws_daily_content_job"
+JOB_ID_EVENING = "aws_daily_content_job_evening"
 _daily_job_lock = threading.Lock()
 _last_run_status: dict[str, Any] = {
     "running_now": False,
@@ -225,24 +226,30 @@ def pick_daily_run_time(
     target_date: date,
     settings=None,
     rng: Optional[random.Random] = None,
+    window_start: Optional[str] = None,
+    window_end: Optional[str] = None,
 ) -> datetime:
-    """Pick one randomized daily timestamp inside [08:00, 11:00) IST (or custom configured window/peak)."""
+    """Pick one randomized daily timestamp inside the configured IST window (default [08:00, 11:00) IST)."""
     cfg = settings or get_settings()
     gen = rng or random.SystemRandom()
     tz = ZoneInfo(cfg.DAILY_TIMEZONE)
 
-    win_start = _parse_hhmm_minutes(cfg.DAILY_WINDOW_START)
-    win_end = _parse_hhmm_minutes(cfg.DAILY_WINDOW_END)
-    peak_start = max(win_start, _parse_hhmm_minutes(cfg.DAILY_PEAK_START))
-    peak_end = min(win_end, _parse_hhmm_minutes(cfg.DAILY_PEAK_END))
+    win_start = _parse_hhmm_minutes(window_start or cfg.DAILY_WINDOW_START)
+    win_end = _parse_hhmm_minutes(window_end or cfg.DAILY_WINDOW_END)
 
-    peak_minutes = list(range(peak_start, peak_end))
-    off_peak_minutes = list(range(win_start, peak_start)) + list(range(peak_end, win_end))
-
-    if peak_minutes and off_peak_minutes:
-        chosen_pool = peak_minutes if gen.random() < float(cfg.DAILY_PEAK_WEIGHT) else off_peak_minutes
+    if window_start is not None or window_end is not None:
+        chosen_pool = list(range(win_start, max(win_start + 1, win_end)))
     else:
-        chosen_pool = peak_minutes or off_peak_minutes or [win_start]
+        peak_start = max(win_start, _parse_hhmm_minutes(cfg.DAILY_PEAK_START))
+        peak_end = min(win_end, _parse_hhmm_minutes(cfg.DAILY_PEAK_END))
+
+        peak_minutes = list(range(peak_start, peak_end))
+        off_peak_minutes = list(range(win_start, peak_start)) + list(range(peak_end, win_end))
+
+        if peak_minutes and off_peak_minutes:
+            chosen_pool = peak_minutes if gen.random() < float(cfg.DAILY_PEAK_WEIGHT) else off_peak_minutes
+        else:
+            chosen_pool = peak_minutes or off_peak_minutes or [win_start]
 
     minute_of_day = gen.choice(chosen_pool)
     second = gen.randint(0, 59)
@@ -258,7 +265,7 @@ def pick_daily_run_time(
 
 
 def schedule_next_daily_job(force_tomorrow: bool = False, rng: Optional[random.Random] = None) -> Optional[datetime]:
-    """Schedule the next random daily job using DateTrigger inside the configured IST window (default 08:00-11:00)."""
+    """Schedule the next random morning daily job using DateTrigger inside [08:00, 11:00) IST."""
     settings = get_settings()
     if not settings.DAILY_SCHEDULE_ENABLED:
         return None
@@ -287,7 +294,44 @@ def schedule_next_daily_job(force_tomorrow: bool = False, rng: Optional[random.R
         replace_existing=True,
         max_instances=1,
     )
-    logger.info("Scheduled next random daily job for %s (%s).", run_dt.isoformat(), settings.DAILY_COMMAND)
+    logger.info("Scheduled next morning daily job for %s (%s).", run_dt.isoformat(), settings.DAILY_COMMAND)
+    return run_dt
+
+
+def schedule_next_evening_job(force_tomorrow: bool = False, rng: Optional[random.Random] = None) -> Optional[datetime]:
+    """Schedule the next random evening daily job using DateTrigger inside [16:00, 19:00) IST."""
+    settings = get_settings()
+    if not (
+        settings.DAILY_SCHEDULE_ENABLED
+        and settings.DAILY_RANDOM_WINDOW_ENABLED
+        and getattr(settings, "DAILY_SECOND_SLOT_ENABLED", False)
+    ):
+        return None
+    tz = ZoneInfo(settings.DAILY_TIMEZONE)
+    now = datetime.now(tz)
+    ev_start = settings.DAILY_EVENING_WINDOW_START
+    ev_end = settings.DAILY_EVENING_WINDOW_END
+
+    if force_tomorrow:
+        run_dt = pick_daily_run_time(
+            now.date() + timedelta(days=1), settings=settings, rng=rng, window_start=ev_start, window_end=ev_end
+        )
+    else:
+        candidate = pick_daily_run_time(
+            now.date(), settings=settings, rng=rng, window_start=ev_start, window_end=ev_end
+        )
+        run_dt = candidate if candidate > now + timedelta(seconds=30) else pick_daily_run_time(
+            now.date() + timedelta(days=1), settings=settings, rng=rng, window_start=ev_start, window_end=ev_end
+        )
+
+    _scheduler.add_job(
+        _run_evening_and_reschedule,
+        trigger=DateTrigger(run_date=run_dt, timezone=tz),
+        id=JOB_ID_EVENING,
+        replace_existing=True,
+        max_instances=1,
+    )
+    logger.info("Scheduled next evening daily job for %s (%s).", run_dt.isoformat(), settings.DAILY_COMMAND)
     return run_dt
 
 
@@ -295,9 +339,18 @@ def _run_daily_and_reschedule() -> None:
     try:
         run_daily_job(skip_scrape_if_queued=False, test_mode=None)
     except Exception as exc:
-        logger.exception("Scheduled daily run failed: %s", exc)
+        logger.exception("Scheduled morning daily run failed: %s", exc)
     finally:
         schedule_next_daily_job(force_tomorrow=True)
+
+
+def _run_evening_and_reschedule() -> None:
+    try:
+        run_daily_job(skip_scrape_if_queued=False, test_mode=None)
+    except Exception as exc:
+        logger.exception("Scheduled evening daily run failed: %s", exc)
+    finally:
+        schedule_next_evening_job(force_tomorrow=True)
 
 
 @asynccontextmanager
@@ -313,10 +366,12 @@ async def lifespan(_app: FastAPI):
             _scheduler = BackgroundScheduler()
             _scheduler.start()
         next_dt = schedule_next_daily_job(force_tomorrow=False)
+        next_ev_dt = schedule_next_evening_job(force_tomorrow=False)
         logger.info(
-            "AWS daily scheduler started (random_window=%s, next_run=%s, command=%s).",
+            "AWS daily scheduler started (random_window=%s, next_morning=%s, next_evening=%s, command=%s).",
             settings.DAILY_RANDOM_WINDOW_ENABLED,
             next_dt.isoformat() if next_dt else "none",
+            next_ev_dt.isoformat() if next_ev_dt else "none",
             settings.DAILY_COMMAND,
         )
     yield
@@ -333,6 +388,7 @@ app = FastAPI(title="AI Content Automation AWS Approval Service", lifespan=lifes
 def health():
     settings = get_settings()
     job = _scheduler.get_job(JOB_ID) if _scheduler.running else None
+    ev_job = _scheduler.get_job(JOB_ID_EVENING) if _scheduler.running else None
     mode = "random_window" if settings.DAILY_RANDOM_WINDOW_ENABLED else "fixed_cron"
     if not settings.DAILY_RANDOM_WINDOW_ENABLED:
         window_desc = f"{settings.DAILY_RUN_TIME} ({settings.DAILY_TIMEZONE})"
@@ -346,13 +402,28 @@ def health():
             f"{settings.DAILY_WINDOW_START}-{settings.DAILY_WINDOW_END} "
             f"({int(settings.DAILY_PEAK_WEIGHT * 100)}% {settings.DAILY_PEAK_START}-{settings.DAILY_PEAK_END}, {settings.DAILY_TIMEZONE})"
         )
+    second_enabled = bool(
+        settings.DAILY_SCHEDULE_ENABLED
+        and settings.DAILY_RANDOM_WINDOW_ENABLED
+        and getattr(settings, "DAILY_SECOND_SLOT_ENABLED", False)
+    )
+    next_morning_iso = job.next_run_time.isoformat() if (job and job.next_run_time) else None
+    next_evening_iso = ev_job.next_run_time.isoformat() if (ev_job and ev_job.next_run_time) else None
     return {
         "status": "ok",
         "db_ok": get_db_service().health_check().get("ok", False),
         "daily_schedule_enabled": settings.DAILY_SCHEDULE_ENABLED,
         "daily_schedule_mode": mode,
+        "daily_posts_per_day": 2 if second_enabled else 1,
         "daily_run_time": window_desc,
-        "next_run": job.next_run_time.isoformat() if (job and job.next_run_time) else None,
+        "evening_run_time": (
+            f"random {settings.DAILY_EVENING_WINDOW_START}-{settings.DAILY_EVENING_WINDOW_END} ({settings.DAILY_TIMEZONE})"
+            if second_enabled
+            else None
+        ),
+        "next_run": next_morning_iso,
+        "next_evening_run": next_evening_iso,
+        "next_runs": sorted([t for t in (next_morning_iso, next_evening_iso) if t]),
     }
 
 

@@ -176,7 +176,7 @@ cd "c:\Temp Files\Daily Tasks Automation\Posting Activity"
 The project supports unattended **daily scheduled execution** on AWS EC2 / Lightsail with **minimal Gemini & scraping calls** and **one-click HMAC-signed email approval links**:
 
 1. **Daily Schedule (`APScheduler` in `approval_server.py`)**:
-   - Runs once per day at a randomized time strictly between `08:00` and `11:00` AM IST (`Asia/Kolkata`) for `DAILY_COMMAND` (`start` by default).
+   - Runs **twice per day** at randomized times inside **`08:00-11:00` AM** and **`16:00-19:00` (4:00-7:00 PM)** IST (`Asia/Kolkata`) for `DAILY_COMMAND` (`start` by default).
    - Discovers trending AI news, researches & fact-checks the top topic, drafts the post, finds & verifies an image (`browser_search`), pauses at `AWAITING_APPROVAL` in Supabase (`PostgresSaver`), and sends an approval email with three signed buttons:
      - **POST**: Resumes the checkpointed workflow in Supabase and publishes the approved post (`APPROVE_LINKEDIN_ONLY` / `APPROVE_X_ONLY` / `APPROVE_BOTH`).
      - **REJECT (Retry Another)**: Reuses the remaining ranked topics already stored in Supabase (`skip_scrape_if_queued=True`, **zero extra web scraping**) and emails you a fresh draft.
@@ -204,6 +204,9 @@ The project supports unattended **daily scheduled execution** on AWS EC2 / Light
    DAILY_PEAK_START=08:00
    DAILY_PEAK_END=11:00
    DAILY_PEAK_WEIGHT=1.0
+   DAILY_SECOND_SLOT_ENABLED=true
+   DAILY_EVENING_WINDOW_START=16:00
+   DAILY_EVENING_WINDOW_END=19:00
    DAILY_TIMEZONE=Asia/Kolkata
    DAILY_COMMAND=start
    ```

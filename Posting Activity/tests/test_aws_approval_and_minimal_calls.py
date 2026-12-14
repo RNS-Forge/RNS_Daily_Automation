@@ -549,6 +549,53 @@ def test_strict_morning_8_to_11_daily_scheduler_window(monkeypatch):
     reset_settings_cache()
 
 
+def test_two_daily_posts_morning_and_evening_ist_windows(monkeypatch):
+    import random
+    from datetime import date, datetime
+
+    monkeypatch.setenv("DAILY_SCHEDULE_ENABLED", "true")
+    monkeypatch.setenv("DAILY_RANDOM_WINDOW_ENABLED", "true")
+    monkeypatch.setenv("DAILY_WINDOW_START", "08:00")
+    monkeypatch.setenv("DAILY_WINDOW_END", "11:00")
+    monkeypatch.setenv("DAILY_PEAK_START", "08:00")
+    monkeypatch.setenv("DAILY_PEAK_END", "11:00")
+    monkeypatch.setenv("DAILY_PEAK_WEIGHT", "1.0")
+    monkeypatch.setenv("DAILY_SECOND_SLOT_ENABLED", "true")
+    monkeypatch.setenv("DAILY_EVENING_WINDOW_START", "16:00")
+    monkeypatch.setenv("DAILY_EVENING_WINDOW_END", "19:00")
+    monkeypatch.setenv("DAILY_TIMEZONE", "Asia/Kolkata")
+    s = reset_settings_cache()
+
+    rng = random.Random(456)
+    for _ in range(200):
+        ev_dt = approval_server.pick_daily_run_time(
+            date(2026, 12, 15),
+            settings=s,
+            rng=rng,
+            window_start=s.DAILY_EVENING_WINDOW_START,
+            window_end=s.DAILY_EVENING_WINDOW_END,
+        )
+        assert str(ev_dt.tzinfo) == "Asia/Kolkata"
+        assert 16 <= ev_dt.hour < 19
+
+    fake_db = MagicMock()
+    fake_db.health_check.return_value = {"ok": True}
+    with patch.object(approval_server, "get_db_service", return_value=fake_db), TestClient(approval_server.app) as client:
+        res = client.get("/health")
+        assert res.status_code == 200
+        body = res.json()
+        assert body["daily_posts_per_day"] == 2
+        assert body["daily_run_time"] == "random 08:00-11:00 (Asia/Kolkata)"
+        assert body["evening_run_time"] == "random 16:00-19:00 (Asia/Kolkata)"
+        m_dt = datetime.fromisoformat(body["next_run"])
+        e_dt = datetime.fromisoformat(body["next_evening_run"])
+        assert 8 <= m_dt.hour < 11
+        assert 16 <= e_dt.hour < 19
+        assert len(body["next_runs"]) == 2
+
+    reset_settings_cache()
+
+
 def test_db_manager_cooldown_brain_and_zero_wasted_api_calls(tmp_path, monkeypatch):
     from agents.db_manager_agent import DBManagerAgent
     from agents.fact_checker_agent import FactCheckingAgent

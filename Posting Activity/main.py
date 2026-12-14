@@ -692,8 +692,13 @@ def cmd_serve_aws() -> int:
         return 1
     import uvicorn
 
+    evening_note = (
+        f" + evening {settings.DAILY_EVENING_WINDOW_START}-{settings.DAILY_EVENING_WINDOW_END}"
+        if (settings.DAILY_RANDOM_WINDOW_ENABLED and getattr(settings, "DAILY_SECOND_SLOT_ENABLED", False))
+        else ""
+    )
     sched_desc = (
-        f"random {settings.DAILY_WINDOW_START}-{settings.DAILY_WINDOW_END} ({int(settings.DAILY_PEAK_WEIGHT * 100)}% {settings.DAILY_PEAK_START}-{settings.DAILY_PEAK_END} {settings.DAILY_TIMEZONE})"
+        f"random {settings.DAILY_WINDOW_START}-{settings.DAILY_WINDOW_END}{evening_note} ({settings.DAILY_TIMEZONE})"
         if settings.DAILY_RANDOM_WINDOW_ENABLED
         else f"{settings.DAILY_RUN_TIME} {settings.DAILY_TIMEZONE}"
     )
