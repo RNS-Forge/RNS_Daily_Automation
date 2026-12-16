@@ -48,9 +48,24 @@ finally {
 Write-Host "[4/5] Extracting bundle & restarting host systemd service..." -ForegroundColor Cyan
 ssh @SSH_OPTS -i "$KEY" $EC2_HOST "tar -xzf /tmp/ai_automation_deploy.tar.gz -C $REMOTE_DIR && rm -f /tmp/ai_automation_deploy.tar.gz && sudo chown -R ubuntu:ubuntu $REMOTE_DIR && if [ -d /opt/tagui ]; then sudo chown -R ubuntu:ubuntu /opt/tagui; fi && sudo cp $REMOTE_DIR/aws/systemd-ai-automation.service /etc/systemd/system/ai-automation-approval.service && sudo systemctl daemon-reload && sudo systemctl enable ai-automation-approval && sudo systemctl restart ai-automation-approval && sudo systemctl status ai-automation-approval --no-pager -n 10"
 
-Write-Host "[5/5] Checking live /health & /status..." -ForegroundColor Cyan
-Start-Sleep -Seconds 4
-Invoke-RestMethod -Uri "http://16.179.219.41:8080/health" | Format-List
+Write-Host "[5/5] Waiting for live /health & /status..." -ForegroundColor Cyan
+$healthOk = $false
+for ($i = 1; $i -le 10; $i++) {
+    Start-Sleep -Seconds 3
+    try {
+        $h = Invoke-RestMethod -Uri "http://16.179.219.41:8080/health" -TimeoutSec 5
+        $h | Format-List
+        $healthOk = $true
+        break
+    } catch {
+        Write-Host "  Waiting for port 8080 startup ($i/10)..." -ForegroundColor DarkGray
+    }
+}
+if (-not $healthOk) {
+    Write-Host "Service did not respond on :8080 after 30s. Recent EC2 logs:" -ForegroundColor Red
+    ssh @SSH_OPTS -i "$KEY" $EC2_HOST "sudo journalctl -u ai-automation-approval -n 35 --no-pager"
+    throw "Health check failed on http://16.179.219.41:8080/health"
+}
 Invoke-RestMethod -Uri "http://16.179.219.41:8080/status" | ConvertTo-Json -Depth 4
 
 if ($TriggerRun) {
