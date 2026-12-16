@@ -4,6 +4,8 @@ import logging
 import os
 import re
 import shutil
+import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -83,6 +85,21 @@ class XPlaywrightPublisher:
         screenshot_path = self.settings.generated_content_dir / f"{workflow_id}_x_playwright.png"
         published_url: Optional[str] = None
         error_msg: Optional[str] = None
+        watchdog_s = max(90.0, float(self.settings.TAGUI_TIMEOUT_SECONDS or 150))
+        timed_out = threading.Event()
+
+        def _on_pw_timeout() -> None:
+            timed_out.set()
+            logger.warning("Playwright X watchdog (%ss) triggered; killing %s.", watchdog_s, profile_dir)
+            if os.name != "nt":
+                try:
+                    subprocess.run(["pkill", "-9", "-f", str(profile_dir)], check=False, capture_output=True)
+                except Exception:
+                    pass
+
+        timer = threading.Timer(watchdog_s, _on_pw_timeout)
+        timer.daemon = True
+        timer.start()
 
         try:
             with sync_playwright() as p:
@@ -283,7 +300,7 @@ class XPlaywrightPublisher:
                 "raw_output": "\n".join(steps),
             }
         except Exception as exc:
-            error_msg = str(exc)
+            error_msg = f"Playwright X watchdog timeout ({watchdog_s}s): {exc}" if timed_out.is_set() else str(exc)
             logger.warning("Playwright X publishing failed (%s): %s", workflow_id, error_msg)
             return {
                 "ok": False,
@@ -297,3 +314,5 @@ class XPlaywrightPublisher:
                 "raw_output": "\n".join(steps),
                 "error": error_msg,
             }
+        finally:
+            timer.cancel()

@@ -1212,3 +1212,36 @@ def test_database_ssl_disconnect_auto_recovers(tmp_path, monkeypatch):
         assert res["tables_after"] == ["workflows"]
         assert calls["reset"] == 1
         assert calls["inspect"] == 3
+
+
+def test_browser_tools_http_fast_path_skips_chrome_for_news_html():
+    from tools.browser_tools import ChromeBrowserTool
+
+    sample_html = (
+        "<html><head><title>TechCrunch AI</title></head><body><main>"
+        + "<article><h2>AI Release Update 2026</h2><p>" + ("Detailed engineering coverage " * 12) + "</p>"
+        + "<a href='/a1'>Link 1</a><a href='/a2'>Link 2</a><a href='/a3'>Link 3</a></article>"
+        + "</main></body></html>"
+    )
+    fake_resp = MagicMock(status_code=200, text=sample_html, url="https://techcrunch.com/category/artificial-intelligence/")
+
+    with (
+        patch("tools.browser_tools.httpx.get", return_value=fake_resp) as mock_get,
+        patch("tools.browser_tools.sync_playwright") as mock_pw,
+    ):
+        tool = ChromeBrowserTool()
+        batch = tool.fetch_many(
+            [
+                "https://techcrunch.com/category/artificial-intelligence/",
+                "https://the-decoder.com/",
+            ]
+        )
+        assert len(batch) == 2
+        assert all(getattr(item, "used_chrome", True) is False for item in batch)
+        assert all(getattr(item, "blocked_reason", "x") is None for item in batch)
+        assert mock_get.call_count == 2
+        mock_pw.assert_not_called()
+
+        single = tool.fetch_page("https://venturebeat.com/category/ai")
+        assert single.used_chrome is False
+        mock_pw.assert_not_called()

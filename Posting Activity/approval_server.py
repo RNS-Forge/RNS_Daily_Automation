@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import html
 import logging
+import os
 import random
+import subprocess
 import threading
 import time
 import traceback
@@ -36,6 +38,8 @@ _scheduler = BackgroundScheduler()
 JOB_ID = "aws_daily_content_job"
 JOB_ID_EVENING = "aws_daily_content_job_evening"
 _daily_job_lock = threading.Lock()
+_run_started_mono: Optional[float] = None
+STALE_RUN_TIMEOUT_SECONDS = 900.0
 _last_run_status: dict[str, Any] = {
     "running_now": False,
     "workflow_id": None,
@@ -109,20 +113,54 @@ def _send_failure_alert_email(
         logger.exception("Failed sending crash alert email for %s: %s", wf_id, mail_exc)
 
 
+def _reclaim_hung_headless_chrome_if_stale() -> bool:
+    """If an earlier run has been stuck > 15 min, kill only temp headless Chrome profiles so it unwinds safely."""
+    if not _daily_job_lock.locked() or _run_started_mono is None:
+        return False
+    elapsed = time.monotonic() - _run_started_mono
+    if elapsed < STALE_RUN_TIMEOUT_SECONDS:
+        return False
+    logger.error(
+        "Active run %s has been stuck for %.0fs (> %ss). Cleaning up temporary headless Chrome profiles.",
+        _last_run_status.get("workflow_id"),
+        elapsed,
+        STALE_RUN_TIMEOUT_SECONDS,
+    )
+    if os.name != "nt":
+        for pat in ("pw_fetch_", "pw_many_", "playwright_chromiumdev_profile"):
+            try:
+                subprocess.run(["pkill", "-9", "-f", pat], check=False, capture_output=True)
+            except Exception:
+                pass
+    return True
+
+
 def run_daily_job(
     skip_scrape_if_queued: bool = False,
     test_mode: bool | None = None,
     command: Optional[str] = None,
 ) -> dict[str, Any]:
     """Run one daily pipeline with overlap guard and guaranteed failure alert emailing."""
+    global _run_started_mono
     if not _daily_job_lock.acquire(blocking=False):
-        logger.warning("Skipping overlapping run_daily_job because another run is already in progress.")
-        return {
-            "ok": False,
-            "already_running": True,
-            "workflow_id": _last_run_status.get("workflow_id"),
-            "workflow_status": "ALREADY_RUNNING",
-        }
+        reclaimed = _reclaim_hung_headless_chrome_if_stale()
+        if reclaimed:
+            # Give the unwinding thread up to 5s to release the lock cleanly
+            if not _daily_job_lock.acquire(timeout=5.0):
+                return {
+                    "ok": False,
+                    "already_running": True,
+                    "workflow_id": _last_run_status.get("workflow_id"),
+                    "workflow_status": "STALE_UNWINDING",
+                }
+        else:
+            logger.warning("Skipping overlapping run_daily_job because another run is already in progress.")
+            return {
+                "ok": False,
+                "already_running": True,
+                "workflow_id": _last_run_status.get("workflow_id"),
+                "workflow_status": "ALREADY_RUNNING",
+            }
 
     settings = get_settings()
     wf_id = f"wf-{uuid.uuid4().hex[:10]}"
@@ -130,6 +168,7 @@ def run_daily_job(
     if chosen_cmd not in ("start", "linkedin", "twitter"):
         chosen_cmd = "start"
 
+    _run_started_mono = time.monotonic()
     _last_run_status.update(
         {
             "running_now": True,
@@ -218,6 +257,7 @@ def run_daily_job(
             "error": str(exc),
         }
     finally:
+        _run_started_mono = None
         _daily_job_lock.release()
 
 
@@ -474,7 +514,7 @@ def trigger_daily_run(
     background_tasks: BackgroundTasks,
     command: Optional[str] = Query(default=None, description="Optional override: start | linkedin | twitter"),
 ):
-    if _daily_job_lock.locked():
+    if _daily_job_lock.locked() and not _reclaim_hung_headless_chrome_if_stale():
         return {
             "started": False,
             "already_running": True,
