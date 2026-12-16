@@ -4,6 +4,7 @@ import html
 import logging
 import random
 import threading
+import time
 import traceback
 import uuid
 from contextlib import asynccontextmanager
@@ -16,6 +17,7 @@ from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.date import DateTrigger
 from fastapi import BackgroundTasks, FastAPI, Query
 from fastapi.responses import HTMLResponse
+import psycopg
 
 from agents.master_monitor_agent import MasterMonitoringAgent
 from agents.orchestrator import BrainManagerAgent
@@ -146,15 +148,31 @@ def run_daily_job(
 
         use_test = settings.TEST_MODE if test_mode is None else test_mode
         logger.info("Starting daily job %s (command=%s, skip_scrape=%s)", wf_id, chosen_cmd, skip_scrape_if_queued)
-        outcome = start_workflow(
-            workflow_id=wf_id,
-            command=chosen_cmd,
-            test_mode=use_test,
-            require_human_approval=True,
-            unattended=True,
-            skip_scrape_if_queued=skip_scrape_if_queued,
-            send_approval_email_on_pause=True,
-        )
+        try:
+            outcome = start_workflow(
+                workflow_id=wf_id,
+                command=chosen_cmd,
+                test_mode=use_test,
+                require_human_approval=True,
+                unattended=True,
+                skip_scrape_if_queued=skip_scrape_if_queued,
+                send_approval_email_on_pause=True,
+            )
+        except psycopg.OperationalError as db_exc:
+            logger.warning("Transient DB SSL error starting %s (%s); resetting pool and retrying once.", wf_id, db_exc)
+            db.reset_pool()
+            time.sleep(2.0)
+            wf_id = f"wf-{uuid.uuid4().hex[:10]}"
+            _last_run_status["workflow_id"] = wf_id
+            outcome = start_workflow(
+                workflow_id=wf_id,
+                command=chosen_cmd,
+                test_mode=use_test,
+                require_human_approval=True,
+                unattended=True,
+                skip_scrape_if_queued=skip_scrape_if_queued,
+                send_approval_email_on_pause=True,
+            )
         res = outcome.get("result") or {}
         paused_at = outcome.get("next") or []
         wf_status = "AWAITING_APPROVAL" if "human_approval" in paused_at else res.get("workflow_status", "UNKNOWN")

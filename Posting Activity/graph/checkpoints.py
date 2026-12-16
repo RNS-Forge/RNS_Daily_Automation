@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import logging
+import time
 from contextlib import contextmanager
 from typing import Iterator
 
+import psycopg
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.checkpoint.postgres import PostgresSaver
 
@@ -16,14 +18,24 @@ logger = logging.getLogger(__name__)
 def get_checkpointer(use_memory_fallback: bool = False) -> Iterator[PostgresSaver | MemorySaver]:
     """
     Provide the official LangGraph PostgreSQL Checkpointer backed by Supabase PostgreSQL.
-    Falls back to MemorySaver only when explicitly requested for isolated unit tests.
+    Retries transient SSL/OperationalError once before failing.
     """
     if use_memory_fallback:
         yield MemorySaver()
         return
 
     db = get_db_service()
-    dsn = db.resolve_dsn()
-    with PostgresSaver.from_conn_string(dsn) as checkpointer:
-        checkpointer.setup()
-        yield checkpointer
+    for attempt in range(2):
+        dsn = db.resolve_dsn()
+        try:
+            with PostgresSaver.from_conn_string(dsn) as checkpointer:
+                checkpointer.setup()
+                yield checkpointer
+                return
+        except psycopg.OperationalError as exc:
+            if attempt == 0:
+                logger.warning("PostgresSaver SSL/connection error; retrying with fresh DSN: %s", exc)
+                db.reset_pool()
+                time.sleep(1.5)
+                continue
+            raise

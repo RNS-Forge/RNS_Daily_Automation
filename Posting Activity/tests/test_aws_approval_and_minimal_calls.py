@@ -1155,3 +1155,60 @@ def test_playwright_x_publisher_replaces_tagui_and_reports_steps(tmp_path, monke
         assert [c["origin"] for c in cands][:2] == ["article_meta", "google_images_chrome"]
 
     reset_settings_cache()
+
+
+def test_database_ssl_disconnect_auto_recovers(tmp_path, monkeypatch):
+    import psycopg
+    from services.database_service import DatabaseService, _verify_conn_alive
+
+    svc = DatabaseService(dsn="postgresql://postgres:pw@localhost:5432/postgres")
+    # 1. Pool check rejects closed connections and checks open ones via SELECT 1
+    closed_conn = MagicMock(closed=True)
+    try:
+        _verify_conn_alive(closed_conn)
+        assert False, "Expected OperationalError for closed conn"
+    except psycopg.OperationalError:
+        pass
+
+    open_conn = MagicMock(closed=False, autocommit=False)
+    _verify_conn_alive(open_conn)
+    open_conn.execute.assert_called_once_with("SELECT 1")
+    assert open_conn.autocommit is False
+
+    # 2. run_migrations resets stale SSL pool & retries cleanly on OperationalError
+    fake_cur = MagicMock()
+    fake_cur.fetchall.return_value = [{"version": "001_initial"}]
+    fake_conn = MagicMock()
+    fake_conn.cursor.return_value.__enter__.return_value = fake_cur
+    fake_conn.cursor.return_value.__exit__.return_value = False
+
+    fake_ctx = MagicMock()
+    fake_ctx.__enter__.return_value = fake_conn
+    fake_ctx.__exit__.return_value = False
+
+    calls = {"inspect": 0, "reset": 0}
+
+    def _inspect_flaky():
+        calls["inspect"] += 1
+        if calls["inspect"] == 1:
+            raise psycopg.OperationalError("consuming input failed: SSL connection has been closed unexpectedly")
+        return ["workflows"]
+
+    orig_reset = svc.reset_pool
+
+    def _track_reset():
+        calls["reset"] += 1
+        orig_reset()
+
+    with (
+        patch.object(svc, "inspect_existing_tables", side_effect=_inspect_flaky),
+        patch.object(svc, "connection", return_value=fake_ctx),
+        patch.object(svc, "reset_pool", side_effect=_track_reset),
+        patch("services.database_service.time.sleep"),
+        patch("services.database_service.PROJECT_ROOT", tmp_path),
+    ):
+        (tmp_path / "migrations").mkdir(parents=True, exist_ok=True)
+        res = svc.run_migrations()
+        assert res["tables_after"] == ["workflows"]
+        assert calls["reset"] == 1
+        assert calls["inspect"] == 3

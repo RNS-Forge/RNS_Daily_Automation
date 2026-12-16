@@ -135,6 +135,15 @@ class MasterMonitoringAgent:
             msg = str(err.get("message") or "")
             if agent_name in ("XPublisher", "LinkedInPublisher") or " anti-bot" in msg.lower() or "anti-bot" in msg.lower():
                 continue  # Already covered with richer root-cause detail above
+            if "ssl connection has been closed" in msg.lower() or "operationalerror" in msg.lower():
+                _add(
+                    component=agent_name,
+                    severity="CRITICAL",
+                    issue="Supabase PostgreSQL SSL connection dropped unexpectedly.",
+                    root_cause="Idle Supabase/PgBouncer SSL socket was closed by NAT or pooler before query execution.",
+                    how_to_fix="DatabaseService now checks connection liveness (`SELECT 1`), expires idle sockets after 180s, and auto-retries on OperationalError.",
+                )
+                continue
             _add(
                 component=agent_name,
                 severity="WARNING" if cat == "WEBSITE_UNAVAILABLE" else "CRITICAL",
